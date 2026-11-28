@@ -21,6 +21,7 @@ import type {
   StockMovement,
   StoreStatusResponse,
   UpdateMenuPayload,
+  UpdateOrderPayload,
   UpdateUserPayload,
   UpsertPromotionPayload,
   UpsertVoucherCampaignPayload,
@@ -413,9 +414,18 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  payOrder: (id: number) =>
+  updateOrder: (id: number, payload: UpdateOrderPayload) =>
+    request<OrderDetail>(`/api/orders/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  payOrder: (id: number, expectedEditVersion?: number) =>
     request<OrderDetail>(`/api/orders/${id}/pay`, {
       method: 'POST',
+      ...(expectedEditVersion !== undefined
+        ? { body: JSON.stringify({ expected_edit_version: expectedEditVersion }) }
+        : {}),
     }),
 
   voidOrder: (id: number, reason?: string) =>

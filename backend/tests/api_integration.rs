@@ -2837,3 +2837,476 @@ async fn test_receipt_review_section_blocks_voucher_issuance() {
     let paid2: OrderDetail = serde_json::from_value(paid2_val).unwrap();
     assert_eq!(paid2.issued_vouchers.len(), 1);
 }
+
+#[tokio::test]
+async fn test_edit_unpaid_order_delta_stock_audit_and_guards() {
+    let (app, pool, admin_cookie) = setup_app().await;
+
+    // Create a waiter and a cashier
+    let (status, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        Some(&admin_cookie),
+        Some(json!({
+            "username": "waiter_edit",
+            "full_name": "Pelayan Edit",
+            "role": "waiter",
+            "password": "Password123!"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        Some(&admin_cookie),
+        Some(json!({
+            "username": "cashier_edit",
+            "full_name": "Kasir Edit",
+            "role": "cashier",
+            "password": "Password123!"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, _, waiter_cookie) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": "waiter_edit", "password": "Password123!" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let waiter_cookie = waiter_cookie.unwrap();
+
+    let (status, _, cashier_cookie) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": "cashier_edit", "password": "Password123!" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let cashier_cookie = cashier_cookie.unwrap();
+
+    // Create 3 stock items: Ayam (initial 1 - tests zero-delta!), Nasi (initial 10), Es Teh (initial 5)
+    let stk_ayam = create_stock(&app, &admin_cookie, "Ayam EditTest", "potong").await;
+    let stk_nasi = create_stock(&app, &admin_cookie, "Nasi EditTest", "porsi").await;
+    let stk_teh = create_stock(&app, &admin_cookie, "Es Teh EditTest", "gelas").await;
+
+    let (status, m_ayam_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/menus",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Ayam Goreng Edit",
+            "category": "Lauk",
+            "price": 15000,
+            "stock_requirements": [{ "stock_item_id": stk_ayam.id, "qty_per_unit": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let m_ayam_id = m_ayam_val["id"].as_i64().unwrap();
+
+    let (status, m_nasi_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/menus",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Nasi Uduk Edit",
+            "category": "Nasi",
+            "price": 8000,
+            "stock_requirements": [{ "stock_item_id": stk_nasi.id, "qty_per_unit": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let m_nasi_id = m_nasi_val["id"].as_i64().unwrap();
+
+    let (status, m_teh_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/menus",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Es Teh Manis Edit",
+            "category": "Minuman",
+            "price": 5000,
+            "stock_requirements": [{ "stock_item_id": stk_teh.id, "qty_per_unit": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let m_teh_id = m_teh_val["id"].as_i64().unwrap();
+
+    let (status, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/store/open",
+        Some(&admin_cookie),
+        Some(json!({
+            "stocks": [
+                { "stock_item_id": stk_ayam.id, "initial_stock": 1 },
+                { "stock_item_id": stk_nasi.id, "initial_stock": 10 },
+                { "stock_item_id": stk_teh.id, "initial_stock": 5 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Waiter creates an UNPAID order: 1 Ayam (15k) + 1 Nasi (8k) = 23k
+    // Ayam stock becomes 0, Nasi becomes 9, Es Teh stays 5
+    let (status, o_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/orders",
+        Some(&waiter_cookie),
+        Some(json!({
+            "customer_label": "Meja 3",
+            "notes": "Sambal pisah",
+            "items": [
+                { "menu_item_id": m_ayam_id, "quantity": 1 },
+                { "menu_item_id": m_nasi_id, "quantity": 1 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let order: OrderDetail = serde_json::from_value(o_val).unwrap();
+    assert_eq!(order.edit_version, 0);
+    assert_eq!(order.total_amount, 23000);
+
+    // 1. Waiter is forbidden from editing (403)
+    let (status, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/orders/{}", order.id),
+        Some(&waiter_cookie),
+        Some(json!({
+            "customer_label": "Meja 3",
+            "notes": "Sambal pisah",
+            "expected_edit_version": 0,
+            "items": [
+                { "menu_item_id": m_ayam_id, "quantity": 1 },
+                { "menu_item_id": m_nasi_id, "quantity": 2 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Change Nasi price from 8000 -> 10000 to verify existing item preserves original price snapshot
+    let (status, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/menus/{m_nasi_id}"),
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Nasi Uduk Edit",
+            "category": "Nasi",
+            "price": 10000,
+            "is_active": true,
+            "stock_requirements": [{ "stock_item_id": stk_nasi.id, "qty_per_unit": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 2. Cashier edits order: keeps 1 Ayam (stock is 0! zero-delta must NOT fail!), Nasi 1->2, adds 1 Es Teh
+    let (status, edited1_val, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/orders/{}", order.id),
+        Some(&cashier_cookie),
+        Some(json!({
+            "customer_label": "Meja 3",
+            "notes": "Sambal pisah",
+            "reason": "Pelanggan tambah nasi & es teh",
+            "expected_edit_version": 0,
+            "items": [
+                { "menu_item_id": m_ayam_id, "quantity": 1 },
+                { "menu_item_id": m_nasi_id, "quantity": 2 },
+                { "menu_item_id": m_teh_id, "quantity": 1 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let edited1: OrderDetail = serde_json::from_value(edited1_val).unwrap();
+    assert_eq!(edited1.edit_version, 1);
+    assert!(edited1.updated_at.is_some());
+    // 1*15000 + 2*8000 (preserved snapshot!) + 1*5000 = 36000
+    assert_eq!(edited1.subtotal_amount, 36000);
+    assert_eq!(edited1.total_amount, 36000);
+    assert_eq!(edited1.edit_logs.len(), 1);
+    assert_eq!(edited1.edit_logs[0].edited_by_username, "cashier_edit");
+    assert_eq!(edited1.edit_logs[0].reason, "Pelanggan tambah nasi & es teh");
+    assert_eq!(edited1.edit_logs[0].before_total, 23000);
+    assert_eq!(edited1.edit_logs[0].after_total, 36000);
+
+    // Verify stock levels: Ayam=0, Nasi=8, Es Teh=4
+    let (ayam_stk,): (i64,) = sqlx::query_as("SELECT current_stock FROM stock_items WHERE id = ?")
+        .bind(stk_ayam.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let (nasi_stk,): (i64,) = sqlx::query_as("SELECT current_stock FROM stock_items WHERE id = ?")
+        .bind(stk_nasi.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let (teh_stk,): (i64,) = sqlx::query_as("SELECT current_stock FROM stock_items WHERE id = ?")
+        .bind(stk_teh.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ayam_stk, 0);
+    assert_eq!(nasi_stk, 8);
+    assert_eq!(teh_stk, 4);
+
+    // 3. No-op edit does not increment edit_version or add a log
+    let (status, noop_val, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/orders/{}", order.id),
+        Some(&cashier_cookie),
+        Some(json!({
+            "customer_label": "Meja 3",
+            "notes": "Sambal pisah",
+            "expected_edit_version": 1,
+            "items": [
+                { "menu_item_id": m_ayam_id, "quantity": 1 },
+                { "menu_item_id": m_nasi_id, "quantity": 2 },
+                { "menu_item_id": m_teh_id, "quantity": 1 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let noop: OrderDetail = serde_json::from_value(noop_val).unwrap();
+    assert_eq!(noop.edit_version, 1);
+    assert_eq!(noop.edit_logs.len(), 1);
+
+    // 4. Stale expected_edit_version on edit fails (409 Conflict)
+    let (status, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/orders/{}", order.id),
+        Some(&cashier_cookie),
+        Some(json!({
+            "customer_label": "Meja 3",
+            "notes": "",
+            "expected_edit_version": 0,
+            "items": [{ "menu_item_id": m_nasi_id, "quantity": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 5. Removing Ayam restores stock_items.current_stock to 1 and sold_qty to 0 without inflating voided_qty
+    let (status, edited2_val, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/orders/{}", order.id),
+        Some(&cashier_cookie),
+        Some(json!({
+            "customer_label": "Meja 3",
+            "notes": "Sambal pisah",
+            "expected_edit_version": 1,
+            "items": [
+                { "menu_item_id": m_nasi_id, "quantity": 2 },
+                { "menu_item_id": m_teh_id, "quantity": 1 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let edited2: OrderDetail = serde_json::from_value(edited2_val).unwrap();
+    assert_eq!(edited2.edit_version, 2);
+    assert_eq!(edited2.total_amount, 21000);
+    assert_eq!(edited2.edit_logs.len(), 2);
+
+    let (ayam_stk,): (i64,) = sqlx::query_as("SELECT current_stock FROM stock_items WHERE id = ?")
+        .bind(stk_ayam.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ayam_stk, 1);
+    let (ayam_sold, ayam_voided): (i64, i64) = sqlx::query_as(
+        "SELECT sold_qty, voided_qty FROM daily_stock_item_snapshots WHERE stock_item_id = ?",
+    )
+    .bind(stk_ayam.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ayam_sold, 0);
+    assert_eq!(ayam_voided, 0);
+
+    // 6. Active promo blocks edit until removed
+    let (status, promo_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/promotions",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Diskon Edit Guard",
+            "discount_type": "FIXED",
+            "discount_value": 2000,
+            "min_order_amount": 10000,
+            "quota_limit": 5,
+            "regular_only": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let promo_id = promo_val["id"].as_i64().unwrap();
+
+    let (status, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/promo", order.id),
+        Some(&cashier_cookie),
+        Some(json!({ "promo_id": promo_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/orders/{}", order.id),
+        Some(&cashier_cookie),
+        Some(json!({
+            "customer_label": "Meja 3",
+            "notes": "",
+            "expected_edit_version": 2,
+            "items": [{ "menu_item_id": m_nasi_id, "quantity": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, _, _) = send_json_with_cookie(
+        &app,
+        Method::DELETE,
+        &format!("/api/orders/{}/promo", order.id),
+        Some(&cashier_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 7. Stale expected_edit_version on pay_order fails (409 Conflict); current version succeeds
+    let (status, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", order.id),
+        Some(&cashier_cookie),
+        Some(json!({ "expected_edit_version": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, paid_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", order.id),
+        Some(&cashier_cookie),
+        Some(json!({ "expected_edit_version": 2 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let paid: OrderDetail = serde_json::from_value(paid_val).unwrap();
+    assert_eq!(paid.status, "PAID");
+
+    // 8. Editing a PAID order fails (409 Conflict)
+    let (status, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/orders/{}", order.id),
+        Some(&cashier_cookie),
+        Some(json!({
+            "customer_label": "Meja 3",
+            "notes": "",
+            "expected_edit_version": 2,
+            "items": [{ "menu_item_id": m_nasi_id, "quantity": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 9. Insufficient stock on positive delta rolls back cleanly, and voiding an edited order restores edited quantities
+    let (status, o2_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/orders",
+        Some(&cashier_cookie),
+        Some(json!({
+            "customer_label": "Meja 4",
+            "items": [{ "menu_item_id": m_teh_id, "quantity": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let o2: OrderDetail = serde_json::from_value(o2_val).unwrap();
+    // Es Teh stock is now 3 (started 5, order1 took 1, o2 took 1)
+
+    // Trying to edit o2 to 10 Es Teh (delta +9 > 3 available) must fail 409 without mutating stock
+    let (status, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/orders/{}", o2.id),
+        Some(&cashier_cookie),
+        Some(json!({
+            "customer_label": "Meja 4",
+            "notes": "",
+            "expected_edit_version": 0,
+            "items": [{ "menu_item_id": m_teh_id, "quantity": 10 }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Valid edit: 1 -> 3 Es Teh (delta +2, remaining stock = 1), then void -> stock restored to 4
+    let (status, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/orders/{}", o2.id),
+        Some(&cashier_cookie),
+        Some(json!({
+            "customer_label": "Meja 4",
+            "notes": "",
+            "expected_edit_version": 0,
+            "items": [{ "menu_item_id": m_teh_id, "quantity": 3 }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/void", o2.id),
+        Some(&cashier_cookie),
+        Some(json!({ "reason": "Batal setelah edit" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (teh_after_void,): (i64,) =
+        sqlx::query_as("SELECT current_stock FROM stock_items WHERE id = ?")
+            .bind(stk_teh.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(teh_after_void, 4);
+}

@@ -7,7 +7,9 @@ import {
   Camera,
   CheckCircle2,
   Clock,
+  History,
   Lock,
+  Pencil,
   Percent,
   Printer,
   RefreshCw,
@@ -19,16 +21,19 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import { BottomSheet } from '../components/BottomSheet';
+import { EditOrderModal } from '../components/EditOrderModal';
 import { VoucherScannerModal } from '../components/VoucherScannerModal';
 import type { ToastMessage } from '../components/ToastContainer';
 import type {
   AuthUser,
+  MenuItem,
   OrderDetail,
   OrderStatus,
   Promotion,
   ReceiptSettings,
   SalesChannel,
   StoreStatusResponse,
+  UpdateOrderPayload,
 } from '../types';
 import { formatRupiah, formatTime, todayLocalDate } from '../utils/format';
 import {
@@ -79,6 +84,10 @@ export function CashierOrdersPage({
   // Post-payment print-or-skip prompt
   const [printPromptOrder, setPrintPromptOrder] = useState<OrderDetail | null>(null);
 
+  // Edit unpaid order modal
+  const [menus, setMenus] = useState<MenuItem[]>([]);
+  const [editTarget, setEditTarget] = useState<OrderDetail | null>(null);
+
   // Void modal
   const [voidTarget, setVoidTarget] = useState<OrderDetail | null>(null);
   const [voidReason, setVoidReason] = useState('');
@@ -109,14 +118,16 @@ export function CashierOrdersPage({
     try {
       setLoading(true);
       setError(null);
-      const [orderData, channelData, promoData] = await Promise.all([
+      const [orderData, channelData, promoData, menuData] = await Promise.all([
         api.listOrders(date, 'ALL'),
         api.listChannels(false),
         api.listPromotions(true).catch(() => [] as Promotion[]),
+        api.listMenus(false).catch(() => [] as MenuItem[]),
       ]);
       setOrders(orderData);
       setChannels(channelData);
       setActivePromos(promoData);
+      setMenus(menuData);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memuat daftar nota');
     } finally {
@@ -286,11 +297,33 @@ export function CashierOrdersPage({
     }
   };
 
+  const handleUpdateOrder = async (orderId: number, payload: UpdateOrderPayload) => {
+    try {
+      setBusyId(orderId);
+      setError(null);
+      const updated = await api.updateOrder(orderId, payload);
+      setEditTarget(null);
+      onOrdersChanged();
+      await loadOrders();
+      onToast(
+        `Nota ${updated.order_number} diperbarui`,
+        `Total menjadi ${formatRupiah(updated.total_amount)}`,
+        'success'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal mengubah isi nota';
+      setError(msg);
+      onToast('Gagal mengubah nota', msg, 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handlePay = async (order: OrderDetail) => {
     try {
       setBusyId(order.id);
       setError(null);
-      const paid = await api.payOrder(order.id);
+      const paid = await api.payOrder(order.id, order.edit_version);
       onOrdersChanged();
       await loadOrders();
       // Offer print-or-skip choice right after payment
@@ -620,6 +653,12 @@ export function CashierOrdersPage({
                           {order.channel_name}
                         </span>
                         {statusBadge(order.status)}
+                        {order.edit_version > 0 && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-bold text-sky-800">
+                            <History className="h-3 w-3" />
+                            Diubah {order.edit_version}×
+                          </span>
+                        )}
                       </div>
                       <p className="mt-1 text-xs text-brand-brown/65">
                         {formatTime(order.created_at)}
@@ -729,6 +768,33 @@ export function CashierOrdersPage({
                     </div>
                   )}
 
+                  {(order.edit_logs ?? []).length > 0 && (
+                    <details className="mt-2 rounded-lg border border-sky-200 bg-sky-50/70 px-2.5 py-1.5 text-[11px] text-sky-900">
+                      <summary className="cursor-pointer font-bold">
+                        Riwayat Perubahan ({order.edit_logs.length})
+                      </summary>
+                      <div className="mt-1.5 space-y-1.5 border-t border-sky-200/70 pt-1.5">
+                        {order.edit_logs.map((log) => (
+                          <div key={log.id} className="text-[10px] leading-relaxed">
+                            <div className="flex flex-wrap items-center justify-between gap-1 font-semibold">
+                              <span>
+                                v{log.edit_version} • @{log.edited_by_username} •{' '}
+                                {formatTime(log.created_at)}
+                              </span>
+                              <span>
+                                {formatRupiah(log.before_total)} → {formatRupiah(log.after_total)}
+                              </span>
+                            </div>
+                            <p className="text-sky-900/90">{log.diff_summary}</p>
+                            {log.reason && (
+                              <p className="italic text-sky-800/80">Alasan: {log.reason}</p>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </details>
+                  )}
+
                   {order.void_reason && (
                     <p className="mt-2 rounded-lg bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700">
                       <strong>Alasan Batal:</strong> {order.void_reason}
@@ -738,6 +804,35 @@ export function CashierOrdersPage({
 
                 {/* Action Footer */}
                 <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-brand-amber-soft/50 pt-3">
+                  {order.status === 'UNPAID' && !isTodayClosed && (
+                    <button
+                      type="button"
+                      disabled={busyId === order.id}
+                      onClick={() => {
+                        const hasDiscount =
+                          order.applied_promotions.length > 0 ||
+                          (order.applied_vouchers ?? []).length > 0;
+                        if (hasDiscount) {
+                          onToast(
+                            'Hapus promo/voucher terlebih dahulu',
+                            'Lepas promo atau voucher yang terpasang sebelum mengubah isi nota.',
+                            'info'
+                          );
+                          return;
+                        }
+                        setEditTarget(order);
+                      }}
+                      className={`inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-bold disabled:opacity-60 ${
+                        order.applied_promotions.length > 0 ||
+                        (order.applied_vouchers ?? []).length > 0
+                          ? 'border-stone-200 bg-stone-50 text-stone-500'
+                          : 'border-sky-300 bg-sky-50 text-sky-800 hover:bg-sky-100'
+                      }`}
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                      <span>Ubah</span>
+                    </button>
+                  )}
                   {order.status === 'UNPAID' && !isTodayClosed && activePromos.length > 0 && (
                     <button
                       type="button"
@@ -1011,6 +1106,15 @@ export function CashierOrdersPage({
           setVoucherCodeInput(code);
           onToast(`Kode terdeteksi: ${code}`, 'Tekan "Terapkan Voucher" untuk memakai', 'info');
         }}
+      />
+
+      {/* Edit Unpaid Order BottomSheet */}
+      <EditOrderModal
+        order={editTarget}
+        menus={menus}
+        busy={editTarget !== null && busyId === editTarget.id}
+        onClose={() => setEditTarget(null)}
+        onSubmit={handleUpdateOrder}
       />
 
       {/* Void Confirmation BottomSheet */}

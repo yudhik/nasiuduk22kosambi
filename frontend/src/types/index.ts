@@ -303,6 +303,21 @@ export interface AppliedVoucherDetail {
   created_at: string;
 }
 
+export interface OrderEditLog {
+  id: number;
+  order_id: number;
+  edit_version: number;
+  edited_by_user_id: number | null;
+  edited_by_username: string;
+  reason: string;
+  before_subtotal: number;
+  after_subtotal: number;
+  before_total: number;
+  after_total: number;
+  diff_summary: string;
+  created_at: string;
+}
+
 export interface OrderDetail {
   id: number;
   order_number: string;
@@ -317,9 +332,12 @@ export interface OrderDetail {
   subtotal_amount: number;
   discount_amount: number;
   total_amount: number;
+  edit_version: number;
+  updated_at: string | null;
   applied_promotions: AppliedPromotionDetail[];
   applied_vouchers: AppliedVoucherDetail[];
   issued_vouchers: IssuedVoucherDetail[];
+  edit_logs: OrderEditLog[];
   created_at: string;
   paid_at: string | null;
   voided_at: string | null;
@@ -331,6 +349,18 @@ export interface CreateOrderPayload {
   channel_id: number;
   customer_label?: string;
   notes?: string;
+  items: Array<{
+    menu_item_id: number;
+    quantity: number;
+    item_note?: string;
+  }>;
+}
+
+export interface UpdateOrderPayload {
+  customer_label?: string;
+  notes?: string;
+  reason?: string;
+  expected_edit_version?: number;
   items: Array<{
     menu_item_id: number;
     quantity: number;

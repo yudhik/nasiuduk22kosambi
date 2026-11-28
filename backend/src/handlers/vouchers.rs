@@ -452,12 +452,19 @@ pub(crate) async fn load_order_detail_tx(
     .bind(order_id)
     .fetch_all(&mut **tx)
     .await?;
+    let edit_logs: Vec<crate::models::OrderEditLog> = sqlx::query_as(
+        "SELECT * FROM order_edit_logs WHERE order_id = ? ORDER BY id DESC",
+    )
+    .bind(order_id)
+    .fetch_all(&mut **tx)
+    .await?;
     Ok(OrderDetail::from_parts(
         order,
         items,
         applied_promos,
         applied_vouchers,
         issued_vouchers,
+        edit_logs,
     ))
 }
 
