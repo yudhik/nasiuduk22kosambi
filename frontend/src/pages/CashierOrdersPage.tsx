@@ -314,6 +314,7 @@ export function CashierOrdersPage({
       const msg = err instanceof Error ? err.message : 'Gagal mengubah isi nota';
       setError(msg);
       onToast('Gagal mengubah nota', msg, 'error');
+      throw err;
     } finally {
       setBusyId(null);
     }
