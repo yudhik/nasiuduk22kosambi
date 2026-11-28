@@ -269,7 +269,7 @@ export function EditOrderModal({
               type="button"
               disabled={busy || draftItems.length === 0 || !hasChanges}
               onClick={() => void handleSave()}
-              className="h-11 rounded-xl bg-brand-orange text-sm font-bold text-white shadow-sm transition hover:bg-brand-orange-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange focus-visible:ring-offset-1 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
+              className="h-11 rounded-xl bg-brand-orange text-sm font-bold text-white shadow-sm transition hover:bg-brand-orange-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange focus-visible:ring-offset-1 active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-brand-cream-deep disabled:text-brand-brown/55 disabled:shadow-none"
             >
               {busy
                 ? 'Menyimpan...'
@@ -342,12 +342,14 @@ export function EditOrderModal({
                             </span>
                           )}
                         </div>
-                        <p className="mt-0.5 text-xs text-brand-brown/75 tabular-nums">
-                          {formatRupiah(item.unit_price)} × {item.quantity} ={' '}
-                          <span className="font-bold text-brand-brown">
+                        <div className="mt-0.5 flex flex-wrap items-baseline gap-x-1.5 text-xs tabular-nums">
+                          <span className="font-extrabold text-brand-brown">
                             {formatRupiah(item.unit_price * item.quantity)}
                           </span>
-                        </p>
+                          <span className="text-[11px] text-brand-brown/65">
+                            ({formatRupiah(item.unit_price)} × {item.quantity})
+                          </span>
+                        </div>
                       </div>
 
                       <div className="flex shrink-0 items-center gap-1">
