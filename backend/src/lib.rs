@@ -237,7 +237,10 @@ pub fn build_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
             "/orders",
             get(handlers::orders::list_orders).post(handlers::orders::create_order),
         )
-        .route("/orders/:id", get(handlers::orders::get_order))
+        .route(
+            "/orders/:id",
+            get(handlers::orders::get_order).put(handlers::orders::update_order),
+        )
         .route(
             "/orders/:id/promo",
             post(handlers::orders::apply_order_promo)

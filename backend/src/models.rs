@@ -640,6 +640,36 @@ pub struct VoidOrderRequest {
     pub reason: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct UpdateOrderRequest {
+    pub customer_label: Option<String>,
+    pub notes: Option<String>,
+    pub items: Vec<CreateOrderItemRequest>,
+    pub reason: Option<String>,
+    pub expected_edit_version: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PayOrderRequest {
+    pub expected_edit_version: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct OrderEditLog {
+    pub id: i64,
+    pub order_id: i64,
+    pub edit_version: i64,
+    pub edited_by_user_id: Option<i64>,
+    pub edited_by_username: String,
+    pub reason: String,
+    pub before_subtotal: i64,
+    pub after_subtotal: i64,
+    pub before_total: i64,
+    pub after_total: i64,
+    pub diff_summary: String,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct OrderItemDetail {
     pub id: i64,
@@ -667,6 +697,8 @@ pub struct OrderRow {
     pub subtotal_amount: i64,
     pub discount_amount: i64,
     pub total_amount: i64,
+    pub edit_version: i64,
+    pub updated_at: Option<String>,
     pub created_at: String,
     pub paid_at: Option<String>,
     pub voided_at: Option<String>,
@@ -688,9 +720,12 @@ pub struct OrderDetail {
     pub subtotal_amount: i64,
     pub discount_amount: i64,
     pub total_amount: i64,
+    pub edit_version: i64,
+    pub updated_at: Option<String>,
     pub applied_promotions: Vec<AppliedPromotionDetail>,
     pub applied_vouchers: Vec<AppliedVoucherDetail>,
     pub issued_vouchers: Vec<IssuedVoucherDetail>,
+    pub edit_logs: Vec<OrderEditLog>,
     pub created_at: String,
     pub paid_at: Option<String>,
     pub voided_at: Option<String>,
@@ -705,6 +740,7 @@ impl OrderDetail {
         applied_promotions: Vec<AppliedPromotionDetail>,
         applied_vouchers: Vec<AppliedVoucherDetail>,
         issued_vouchers: Vec<IssuedVoucherDetail>,
+        edit_logs: Vec<OrderEditLog>,
     ) -> Self {
         Self {
             id: order.id,
@@ -720,9 +756,12 @@ impl OrderDetail {
             subtotal_amount: order.subtotal_amount,
             discount_amount: order.discount_amount,
             total_amount: order.total_amount,
+            edit_version: order.edit_version,
+            updated_at: order.updated_at,
             applied_promotions,
             applied_vouchers,
             issued_vouchers,
+            edit_logs,
             created_at: order.created_at,
             paid_at: order.paid_at,
             voided_at: order.voided_at,

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import {
   Ban,
   Bluetooth,
@@ -7,7 +7,9 @@ import {
   Camera,
   CheckCircle2,
   Clock,
+  History,
   Lock,
+  Pencil,
   Percent,
   Printer,
   RefreshCw,
@@ -19,16 +21,19 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import { BottomSheet } from '../components/BottomSheet';
+import { EditOrderModal } from '../components/EditOrderModal';
 import { VoucherScannerModal } from '../components/VoucherScannerModal';
 import type { ToastMessage } from '../components/ToastContainer';
 import type {
   AuthUser,
+  MenuItem,
   OrderDetail,
   OrderStatus,
   Promotion,
   ReceiptSettings,
   SalesChannel,
   StoreStatusResponse,
+  UpdateOrderPayload,
 } from '../types';
 import { formatRupiah, formatTime, todayLocalDate } from '../utils/format';
 import {
@@ -67,6 +72,9 @@ export function CashierOrdersPage({
   onOrdersChanged,
   onToast,
 }: CashierOrdersPageProps) {
+  const voucherInputId = useId();
+  const voidReasonInputId = useId();
+
   const [date, setDate] = useState(todayLocalDate);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('UNPAID');
   const [channelFilter, setChannelFilter] = useState<number | 'ALL'>('ALL');
@@ -78,6 +86,10 @@ export function CashierOrdersPage({
 
   // Post-payment print-or-skip prompt
   const [printPromptOrder, setPrintPromptOrder] = useState<OrderDetail | null>(null);
+
+  // Edit unpaid order modal
+  const [menus, setMenus] = useState<MenuItem[]>([]);
+  const [editTarget, setEditTarget] = useState<OrderDetail | null>(null);
 
   // Void modal
   const [voidTarget, setVoidTarget] = useState<OrderDetail | null>(null);
@@ -109,14 +121,16 @@ export function CashierOrdersPage({
     try {
       setLoading(true);
       setError(null);
-      const [orderData, channelData, promoData] = await Promise.all([
+      const [orderData, channelData, promoData, menuData] = await Promise.all([
         api.listOrders(date, 'ALL'),
         api.listChannels(false),
         api.listPromotions(true).catch(() => [] as Promotion[]),
+        api.listMenus(false).catch(() => [] as MenuItem[]),
       ]);
       setOrders(orderData);
       setChannels(channelData);
       setActivePromos(promoData);
+      setMenus(menuData);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memuat daftar nota');
     } finally {
@@ -252,9 +266,10 @@ export function CashierOrdersPage({
       setBusyId(order.id);
       setError(null);
       const updated = await api.applyOrderPromo(order.id, promo.id);
+      setOrders((prev) => prev.map((o) => (o.id === updated.id ? updated : o)));
       setPromoTarget(null);
       onOrdersChanged();
-      await loadOrders();
+      void api.listPromotions(true).then(setActivePromos).catch(() => {});
       onToast(
         `Promo "${promo.name}" diterapkan`,
         `Diskon -${formatRupiah(updated.discount_amount)} • Total ${formatRupiah(updated.total_amount)}`,
@@ -273,9 +288,10 @@ export function CashierOrdersPage({
     try {
       setBusyId(order.id);
       setError(null);
-      await api.removeOrderPromo(order.id);
+      const updated = await api.removeOrderPromo(order.id);
+      setOrders((prev) => prev.map((o) => (o.id === updated.id ? updated : o)));
       onOrdersChanged();
-      await loadOrders();
+      void api.listPromotions(true).then(setActivePromos).catch(() => {});
       onToast('Promo dihapus dari nota', undefined, 'info');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gagal menghapus promo';
@@ -286,13 +302,37 @@ export function CashierOrdersPage({
     }
   };
 
+  const handleUpdateOrder = async (orderId: number, payload: UpdateOrderPayload) => {
+    try {
+      setBusyId(orderId);
+      setError(null);
+      const updated = await api.updateOrder(orderId, payload);
+      setOrders((prev) => prev.map((o) => (o.id === updated.id ? updated : o)));
+      setEditTarget(null);
+      onOrdersChanged();
+      void api.listMenus(false).then(setMenus).catch(() => {});
+      onToast(
+        `Nota ${updated.order_number} diperbarui`,
+        `Total menjadi ${formatRupiah(updated.total_amount)}`,
+        'success'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal mengubah isi nota';
+      setError(msg);
+      onToast('Gagal mengubah nota', msg, 'error');
+      throw err;
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handlePay = async (order: OrderDetail) => {
     try {
       setBusyId(order.id);
       setError(null);
-      const paid = await api.payOrder(order.id);
+      const paid = await api.payOrder(order.id, order.edit_version);
+      setOrders((prev) => prev.map((o) => (o.id === paid.id ? paid : o)));
       onOrdersChanged();
-      await loadOrders();
       // Offer print-or-skip choice right after payment
       setPrintPromptOrder(paid);
     } catch (err) {
@@ -308,12 +348,14 @@ export function CashierOrdersPage({
     try {
       setBusyId(voidTarget.id);
       setError(null);
-      await api.voidOrder(voidTarget.id, voidReason.trim() || undefined);
+      const voided = await api.voidOrder(voidTarget.id, voidReason.trim() || undefined);
+      setOrders((prev) => prev.map((o) => (o.id === voided.id ? voided : o)));
       const num = voidTarget.order_number;
       setVoidTarget(null);
       setVoidReason('');
       onOrdersChanged();
-      await loadOrders();
+      void api.listMenus(false).then(setMenus).catch(() => {});
+      void api.listPromotions(true).then(setActivePromos).catch(() => {});
       onToast(`Nota ${num} dibatalkan`, 'Stok telah dikembalikan otomatis', 'info');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal membatalkan nota');
@@ -423,16 +465,18 @@ export function CashierOrdersPage({
         <div className="flex items-center gap-2">
           <input
             type="date"
+            aria-label="Tanggal daftar nota"
             value={date}
             onChange={(e) => setDate(e.target.value)}
-            className="h-10 rounded-xl border border-brand-amber-soft bg-white px-3 text-xs font-bold text-brand-brown focus:border-brand-orange focus:outline-none sm:text-sm"
+            className="h-10 rounded-xl border border-brand-amber-soft bg-white px-3 text-xs font-bold text-brand-brown focus:border-brand-orange focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange sm:text-sm"
           />
           <button
             type="button"
+            aria-label="Segarkan daftar nota"
             onClick={() => void loadOrders()}
-            className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-brand-amber-soft bg-white px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream-deep"
+            className="inline-flex h-10 min-w-[40px] items-center justify-center gap-1.5 rounded-xl border border-brand-amber-soft bg-white px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
           >
-            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`h-4 w-4 ${loading ? 'motion-safe:animate-spin' : ''}`} />
             <span className="hidden sm:inline">Segarkan</span>
           </button>
         </div>
@@ -468,7 +512,7 @@ export function CashierOrdersPage({
               <p className="text-xs font-extrabold text-brand-brown sm:text-sm">
                 Printer Thermal 58mm (Iware X583)
               </p>
-              <p className="text-[11px] text-brand-brown/65">
+              <p className="text-[11px] text-brand-brown/75">
                 {printerMode === 'ble'
                   ? btState.connected
                     ? `Terhubung: ${btState.deviceName} • Cetak 1-klik otomatis`
@@ -482,9 +526,10 @@ export function CashierOrdersPage({
 
           <div className="flex flex-wrap items-center gap-2">
             <select
+              aria-label="Mode printer thermal"
               value={printerMode}
               onChange={(e) => handleModeChange(e.target.value as PrinterMode)}
-              className="h-9 rounded-xl border border-brand-amber-soft bg-brand-cream px-2.5 text-xs font-bold text-brand-brown focus:border-brand-orange focus:outline-none"
+              className="h-10 rounded-xl border border-brand-amber-soft bg-brand-cream px-3 text-xs font-bold text-brand-brown focus:border-brand-orange focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
             >
               <option value="ble">BLE Langsung (58mm)</option>
               <option value="rawbt">RawBT Android (58mm)</option>
@@ -496,7 +541,7 @@ export function CashierOrdersPage({
                 <button
                   type="button"
                   onClick={disconnectBluetoothPrinter}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3 text-xs font-bold text-rose-700 hover:bg-rose-100"
+                  className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3.5 text-xs font-bold text-rose-700 hover:bg-rose-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
                 >
                   <BluetoothOff className="h-3.5 w-3.5" />
                   <span>Putuskan</span>
@@ -506,7 +551,7 @@ export function CashierOrdersPage({
                   type="button"
                   disabled={connectingBt}
                   onClick={() => void handleConnectPrinter()}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-brand-orange px-3 text-xs font-bold text-white shadow-sm hover:bg-brand-orange-dark disabled:opacity-60"
+                  className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-brand-orange px-3.5 text-xs font-bold text-white shadow-sm hover:bg-brand-orange-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange focus-visible:ring-offset-1 disabled:opacity-60"
                 >
                   <Bluetooth className="h-3.5 w-3.5" />
                   <span>{connectingBt ? 'Menghubungkan...' : 'Hubungkan Printer'}</span>
@@ -517,7 +562,7 @@ export function CashierOrdersPage({
               <button
                 type="button"
                 onClick={() => void handleTestPrint()}
-                className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-brand-amber-soft bg-white px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream-deep"
+                className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-brand-amber-soft bg-white px-3.5 text-xs font-bold text-brand-brown hover:bg-brand-cream-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
               >
                 <Printer className="h-3.5 w-3.5" />
                 <span>Test Print</span>
@@ -529,7 +574,11 @@ export function CashierOrdersPage({
 
       {/* Status & Channel Filter Pills */}
       <div className="space-y-2">
-        <div className="no-scrollbar flex flex-nowrap gap-2 overflow-x-auto pb-0.5">
+        <div
+          role="group"
+          aria-label="Filter status nota"
+          className="no-scrollbar flex flex-nowrap gap-2 overflow-x-auto pb-0.5"
+        >
           {(
             [
               { key: 'UNPAID', label: `Belum Bayar (${counts.unpaid})` },
@@ -541,8 +590,9 @@ export function CashierOrdersPage({
             <button
               key={tab.key}
               type="button"
+              aria-pressed={statusFilter === tab.key}
               onClick={() => setStatusFilter(tab.key)}
-              className={`h-9 shrink-0 rounded-full px-4 text-xs font-bold transition ${
+              className={`h-10 shrink-0 rounded-full px-4 text-xs font-bold tabular-nums transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange ${
                 statusFilter === tab.key
                   ? 'bg-brand-orange text-white shadow-sm'
                   : 'bg-white text-brand-brown ring-1 ring-brand-amber-soft hover:bg-brand-cream-deep'
@@ -553,14 +603,19 @@ export function CashierOrdersPage({
           ))}
         </div>
 
-        <div className="no-scrollbar flex flex-nowrap gap-1.5 overflow-x-auto pb-0.5">
+        <div
+          role="group"
+          aria-label="Filter saluran penjualan"
+          className="no-scrollbar flex flex-nowrap gap-1.5 overflow-x-auto pb-0.5"
+        >
           <button
             type="button"
+            aria-pressed={channelFilter === 'ALL'}
             onClick={() => setChannelFilter('ALL')}
-            className={`h-8 shrink-0 rounded-full px-3 text-[11px] font-bold transition ${
+            className={`h-10 shrink-0 rounded-full px-3.5 text-xs font-bold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange ${
               channelFilter === 'ALL'
                 ? 'bg-brand-brown text-brand-cream'
-                : 'bg-white text-brand-brown/80 ring-1 ring-brand-amber-soft'
+                : 'bg-white text-brand-brown/80 ring-1 ring-brand-amber-soft hover:bg-brand-cream-deep'
             }`}
           >
             Semua Channel
@@ -569,11 +624,12 @@ export function CashierOrdersPage({
             <button
               key={ch.id}
               type="button"
+              aria-pressed={channelFilter === ch.id}
               onClick={() => setChannelFilter(ch.id)}
-              className={`h-8 shrink-0 rounded-full px-3 text-[11px] font-bold transition ${
+              className={`h-10 shrink-0 rounded-full px-3.5 text-xs font-bold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange ${
                 channelFilter === ch.id
                   ? 'bg-brand-brown text-brand-cream'
-                  : 'bg-white text-brand-brown/80 ring-1 ring-brand-amber-soft'
+                  : 'bg-white text-brand-brown/80 ring-1 ring-brand-amber-soft hover:bg-brand-cream-deep'
               }`}
             >
               {ch.name}
@@ -583,7 +639,10 @@ export function CashierOrdersPage({
       </div>
 
       {error && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-medium text-rose-700">
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-medium text-rose-700"
+        >
           {error}
         </div>
       )}
@@ -620,15 +679,21 @@ export function CashierOrdersPage({
                           {order.channel_name}
                         </span>
                         {statusBadge(order.status)}
+                        {order.edit_version > 0 && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-bold text-sky-800">
+                            <History className="h-3 w-3" />
+                            Diubah {order.edit_version}×
+                          </span>
+                        )}
                       </div>
-                      <p className="mt-1 text-xs text-brand-brown/65">
+                      <p className="mt-1 text-xs text-brand-brown/75 tabular-nums">
                         {formatTime(order.created_at)}
                         {order.customer_label ? ` • ${order.customer_label}` : ''}
                         {order.waiter_name ? ` • @${order.waiter_name}` : ''}
                       </p>
                     </div>
                     <div className="text-right">
-                      <p className="text-base font-extrabold text-brand-orange">
+                      <p className="text-base font-extrabold text-brand-orange-dark tabular-nums">
                         {formatRupiah(order.total_amount)}
                       </p>
                     </div>
@@ -643,12 +708,12 @@ export function CashierOrdersPage({
                             {item.quantity}× {item.menu_name_snapshot}
                           </span>
                           {item.item_note && (
-                            <p className="text-[11px] italic text-brand-brown/60">
+                            <p className="text-[11px] italic text-brand-brown/75">
                               Catatan: {item.item_note}
                             </p>
                           )}
                         </div>
-                        <span className="shrink-0 font-semibold text-brand-brown/80">
+                        <span className="shrink-0 font-semibold text-brand-brown/85 tabular-nums">
                           {formatRupiah(item.subtotal)}
                         </span>
                       </div>
@@ -656,22 +721,22 @@ export function CashierOrdersPage({
                   </div>
 
                   {order.notes && (
-                    <p className="mt-2 rounded-lg bg-brand-cream px-2.5 py-1.5 text-[11px] text-brand-brown/80">
+                    <p className="mt-2 rounded-lg bg-brand-cream px-2.5 py-1.5 text-[11px] text-brand-brown/85">
                       <strong>Catatan:</strong> {order.notes}
                     </p>
                   )}
 
                   {order.applied_promotions.length > 0 && (
-                    <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] text-emerald-800">
+                    <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-2 text-[11px] text-emerald-900">
                       <div className="min-w-0">
                         <span className="font-bold">
                           Promo:{' '}
                           {order.applied_promotions.map((ap) => ap.promo_name_snapshot).join(', ')}
                         </span>
-                        <span className="ml-1.5 font-extrabold">
+                        <span className="ml-1.5 font-extrabold tabular-nums">
                           (-{formatRupiah(order.discount_amount)})
                         </span>
-                        <span className="block text-[10px] text-emerald-700/80">
+                        <span className="block text-[11px] text-emerald-800/90 tabular-nums">
                           Subtotal {formatRupiah(order.subtotal_amount)} → Bayar{' '}
                           {formatRupiah(order.total_amount)}
                         </span>
@@ -681,10 +746,10 @@ export function CashierOrdersPage({
                           type="button"
                           disabled={busyId === order.id}
                           onClick={() => void handleRemovePromo(order)}
-                          className="inline-flex h-7 items-center gap-1 rounded-lg border border-emerald-300 bg-white px-2 text-[10px] font-bold text-rose-700 hover:bg-rose-50"
-                          title="Hapus promo"
+                          className="inline-flex h-10 shrink-0 items-center gap-1 rounded-xl border border-emerald-300 bg-white px-3 text-xs font-bold text-rose-700 hover:bg-rose-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                          aria-label={`Hapus promo dari ${order.order_number}`}
                         >
-                          <X className="h-3 w-3" />
+                          <X className="h-3.5 w-3.5" />
                           <span>Hapus</span>
                         </button>
                       )}
@@ -692,7 +757,7 @@ export function CashierOrdersPage({
                   )}
 
                   {(order.applied_vouchers ?? []).length > 0 && (
-                    <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
+                    <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900">
                       <div className="min-w-0">
                         <span className="font-bold">
                           Voucher:{' '}
@@ -700,7 +765,7 @@ export function CashierOrdersPage({
                             .map((av) => `${av.code_snapshot} (-${formatRupiah(av.discount_amount)})`)
                             .join(', ')}
                         </span>
-                        <span className="block text-[10px] text-amber-800/80">
+                        <span className="block text-[11px] text-amber-900/85 tabular-nums">
                           Subtotal {formatRupiah(order.subtotal_amount)} → Bayar{' '}
                           {formatRupiah(order.total_amount)}
                         </span>
@@ -710,10 +775,10 @@ export function CashierOrdersPage({
                           type="button"
                           disabled={busyId === order.id}
                           onClick={() => void handleRemoveVoucher(order)}
-                          className="inline-flex h-7 items-center gap-1 rounded-lg border border-amber-300 bg-white px-2 text-[10px] font-bold text-rose-700 hover:bg-rose-50"
-                          title="Hapus voucher"
+                          className="inline-flex h-10 shrink-0 items-center gap-1 rounded-xl border border-amber-300 bg-white px-3 text-xs font-bold text-rose-700 hover:bg-rose-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                          aria-label={`Hapus voucher dari ${order.order_number}`}
                         >
-                          <X className="h-3 w-3" />
+                          <X className="h-3.5 w-3.5" />
                           <span>Hapus</span>
                         </button>
                       )}
@@ -729,6 +794,33 @@ export function CashierOrdersPage({
                     </div>
                   )}
 
+                  {(order.edit_logs ?? []).length > 0 && (
+                    <details className="mt-2 rounded-lg border border-sky-200 bg-sky-50/70 px-2.5 py-1.5 text-[11px] text-sky-900">
+                      <summary className="cursor-pointer font-bold">
+                        Riwayat Perubahan ({order.edit_logs.length})
+                      </summary>
+                      <div className="mt-1.5 space-y-1.5 border-t border-sky-200/70 pt-1.5">
+                        {order.edit_logs.map((log) => (
+                          <div key={log.id} className="text-[10px] leading-relaxed">
+                            <div className="flex flex-wrap items-center justify-between gap-1 font-semibold">
+                              <span>
+                                v{log.edit_version} • @{log.edited_by_username} •{' '}
+                                {formatTime(log.created_at)}
+                              </span>
+                              <span>
+                                {formatRupiah(log.before_total)} → {formatRupiah(log.after_total)}
+                              </span>
+                            </div>
+                            <p className="text-sky-900/90">{log.diff_summary}</p>
+                            {log.reason && (
+                              <p className="italic text-sky-800/80">Alasan: {log.reason}</p>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </details>
+                  )}
+
                   {order.void_reason && (
                     <p className="mt-2 rounded-lg bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700">
                       <strong>Alasan Batal:</strong> {order.void_reason}
@@ -736,70 +828,123 @@ export function CashierOrdersPage({
                   )}
                 </div>
 
-                {/* Action Footer */}
-                <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-brand-amber-soft/50 pt-3">
-                  {order.status === 'UNPAID' && !isTodayClosed && activePromos.length > 0 && (
-                    <button
-                      type="button"
-                      disabled={busyId === order.id}
-                      onClick={() => setPromoTarget(order)}
-                      className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-brand-amber bg-brand-cream px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream-deep disabled:opacity-60"
-                    >
-                      <Percent className="h-3.5 w-3.5 text-brand-orange" />
-                      <span>{order.applied_promotions.length > 0 ? 'Ganti Promo' : 'Promo'}</span>
-                    </button>
-                  )}
-                  {order.status === 'UNPAID' && !isTodayClosed && (
-                    <button
-                      type="button"
-                      disabled={busyId === order.id}
-                      onClick={() => {
-                        setVoucherTarget(order);
-                        setVoucherCodeInput('');
-                      }}
-                      className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 text-xs font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-60"
-                    >
-                      <Ticket className="h-3.5 w-3.5 text-brand-orange" />
-                      <span>
-                        {(order.applied_vouchers ?? []).length > 0 ? 'Ganti Voucher' : 'Voucher'}
-                      </span>
-                    </button>
-                  )}
-                  {order.status === 'UNPAID' && !isTodayClosed && (
-                    <button
-                      type="button"
-                      disabled={busyId === order.id}
-                      onClick={() => void handlePay(order)}
-                      className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 text-xs font-bold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-60"
-                    >
-                      <CheckCircle2 className="h-4 w-4" />
-                      <span>{busyId === order.id ? 'Memproses...' : 'Tandai Lunas'}</span>
-                    </button>
-                  )}
+                {/* Action Footer: Primary settlement row above secondary adjustments */}
+                <div className="mt-4 space-y-2 border-t border-brand-amber-soft/50 pt-3">
+                  {/* Primary Row */}
+                  <div className="flex items-center gap-2">
+                    {order.status === 'UNPAID' && !isTodayClosed && (
+                      <button
+                        type="button"
+                        disabled={busyId === order.id}
+                        onClick={() => void handlePay(order)}
+                        className="inline-flex h-11 flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 text-xs font-bold text-white shadow-sm hover:bg-emerald-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 focus-visible:ring-offset-1 disabled:opacity-60"
+                      >
+                        <CheckCircle2 className="h-4 w-4" />
+                        <span>{busyId === order.id ? 'Memproses...' : 'Tandai Lunas'}</span>
+                      </button>
+                    )}
 
-                  <button
-                    type="button"
-                    disabled={printingId === order.id}
-                    onClick={() => void handlePrintOrder(order)}
-                    className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl bg-brand-orange px-3.5 text-xs font-bold text-white shadow-sm hover:bg-brand-orange-dark disabled:opacity-60"
-                  >
-                    <Printer className="h-4 w-4" />
-                    <span>{printingId === order.id ? 'Mencetak...' : 'Cetak'}</span>
-                  </button>
-
-                  {allowVoidThisOrder && (
                     <button
                       type="button"
-                      disabled={busyId === order.id}
-                      onClick={() => {
-                        setVoidTarget(order);
-                        setVoidReason('');
-                      }}
-                      className="inline-flex h-10 items-center justify-center gap-1 rounded-xl border border-rose-200 bg-rose-50 px-3 text-xs font-bold text-rose-700 hover:bg-rose-100"
+                      disabled={printingId === order.id}
+                      onClick={() => void handlePrintOrder(order)}
+                      className={`inline-flex h-11 items-center justify-center gap-1.5 rounded-xl bg-brand-orange px-4 text-xs font-bold text-white shadow-sm hover:bg-brand-orange-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange focus-visible:ring-offset-1 disabled:opacity-60 ${
+                        order.status !== 'UNPAID' || isTodayClosed ? 'flex-1' : ''
+                      }`}
                     >
-                      <Ban className="h-3.5 w-3.5" />
-                      <span>Batal</span>
+                      <Printer className="h-4 w-4" />
+                      <span>{printingId === order.id ? 'Mencetak...' : 'Cetak'}</span>
                     </button>
+
+                    {allowVoidThisOrder && order.status !== 'UNPAID' && (
+                      <button
+                        type="button"
+                        disabled={busyId === order.id}
+                        onClick={() => {
+                          setVoidTarget(order);
+                          setVoidReason('');
+                        }}
+                        className="inline-flex h-11 items-center justify-center gap-1 rounded-xl border border-rose-200 bg-rose-50 px-3.5 text-xs font-bold text-rose-700 hover:bg-rose-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                      >
+                        <Ban className="h-3.5 w-3.5" />
+                        <span>Batal</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Secondary Adjustments Row (UNPAID only) */}
+                  {order.status === 'UNPAID' && !isTodayClosed && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={busyId === order.id}
+                        onClick={() => {
+                          const hasDiscount =
+                            order.applied_promotions.length > 0 ||
+                            (order.applied_vouchers ?? []).length > 0;
+                          if (hasDiscount) {
+                            onToast(
+                              'Hapus promo/voucher terlebih dahulu',
+                              'Lepas promo atau voucher yang terpasang sebelum mengubah isi nota.',
+                              'info'
+                            );
+                            return;
+                          }
+                          setEditTarget(order);
+                        }}
+                        className={`inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-bold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange disabled:opacity-60 ${
+                          order.applied_promotions.length > 0 ||
+                          (order.applied_vouchers ?? []).length > 0
+                            ? 'border-stone-200 bg-stone-50 text-stone-600'
+                            : 'border-sky-300 bg-sky-50 text-sky-800 hover:bg-sky-100'
+                        }`}
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                        <span>Ubah</span>
+                      </button>
+
+                      {activePromos.length > 0 && (
+                        <button
+                          type="button"
+                          disabled={busyId === order.id}
+                          onClick={() => setPromoTarget(order)}
+                          className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl border border-brand-amber bg-brand-cream px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange disabled:opacity-60"
+                        >
+                          <Percent className="h-3.5 w-3.5 text-brand-orange" />
+                          <span>{order.applied_promotions.length > 0 ? 'Ganti Promo' : 'Promo'}</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={busyId === order.id}
+                        onClick={() => {
+                          setVoucherTarget(order);
+                          setVoucherCodeInput('');
+                        }}
+                        className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 text-xs font-bold text-amber-900 hover:bg-amber-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange disabled:opacity-60"
+                      >
+                        <Ticket className="h-3.5 w-3.5 text-brand-orange" />
+                        <span>
+                          {(order.applied_vouchers ?? []).length > 0 ? 'Ganti Voucher' : 'Voucher'}
+                        </span>
+                      </button>
+
+                      {allowVoidThisOrder && (
+                        <button
+                          type="button"
+                          disabled={busyId === order.id}
+                          onClick={() => {
+                            setVoidTarget(order);
+                            setVoidReason('');
+                          }}
+                          className="inline-flex h-10 items-center justify-center gap-1 rounded-xl border border-rose-200 bg-rose-50 px-3 text-xs font-bold text-rose-700 hover:bg-rose-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                        >
+                          <Ban className="h-3.5 w-3.5" />
+                          <span>Batal</span>
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               </div>
@@ -976,29 +1121,33 @@ export function CashierOrdersPage({
       >
         <form onSubmit={handleApplyVoucher} className="space-y-3">
           <div>
-            <label className="mb-1 block text-xs font-semibold text-brand-brown/80">
+            <label
+              htmlFor={voucherInputId}
+              className="mb-1 block text-xs font-semibold text-brand-brown/85"
+            >
               Kode Voucher (Scan QR/Barcode atau Ketik Manual)
             </label>
             <div className="flex gap-2">
               <input
+                id={voucherInputId}
                 type="text"
                 value={voucherCodeInput}
                 onChange={(e) => setVoucherCodeInput(e.target.value.toUpperCase())}
                 placeholder="cth: NU22-K7M9P2"
-                className="h-11 flex-1 rounded-xl border border-brand-amber-soft px-3.5 font-mono text-sm font-bold uppercase text-brand-brown focus:border-brand-orange focus:outline-none"
+                className="h-11 flex-1 rounded-xl border border-brand-amber-soft px-3.5 font-mono text-sm font-bold uppercase text-brand-brown focus:border-brand-orange focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
                 autoFocus
               />
               <button
                 type="button"
                 onClick={() => setScannerOpen(true)}
-                className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-xl border border-brand-amber bg-brand-cream px-3.5 text-xs font-bold text-brand-brown hover:bg-brand-cream-deep"
+                className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-xl border border-brand-amber bg-brand-cream px-3.5 text-xs font-bold text-brand-brown hover:bg-brand-cream-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
               >
                 <Camera className="h-4 w-4 text-brand-orange" />
                 <span>Scan</span>
               </button>
             </div>
           </div>
-          <p className="text-[11px] text-brand-brown/65">
+          <p className="text-[11px] text-brand-brown/75">
             Voucher dapat digabung (stack) dengan Promo Diskon pada nota yang sama.
           </p>
         </form>
@@ -1011,6 +1160,15 @@ export function CashierOrdersPage({
           setVoucherCodeInput(code);
           onToast(`Kode terdeteksi: ${code}`, 'Tekan "Terapkan Voucher" untuk memakai', 'info');
         }}
+      />
+
+      {/* Edit Unpaid Order BottomSheet */}
+      <EditOrderModal
+        order={editTarget}
+        menus={menus}
+        busy={editTarget !== null && busyId === editTarget.id}
+        onClose={() => setEditTarget(null)}
+        onSubmit={handleUpdateOrder}
       />
 
       {/* Void Confirmation BottomSheet */}
@@ -1044,15 +1202,19 @@ export function CashierOrdersPage({
         }
       >
         <form onSubmit={handleVoid}>
-          <label className="mb-1 block text-xs font-semibold text-brand-brown/80">
+          <label
+            htmlFor={voidReasonInputId}
+            className="mb-1 block text-xs font-semibold text-brand-brown/85"
+          >
             Alasan Pembatalan (Opsional)
           </label>
           <input
+            id={voidReasonInputId}
             type="text"
             value={voidReason}
             onChange={(e) => setVoidReason(e.target.value)}
             placeholder="cth: Salah input / Pelanggan batal"
-            className="h-11 w-full rounded-xl border border-brand-amber-soft px-3.5 text-sm text-brand-brown focus:border-brand-orange focus:outline-none"
+            className="h-11 w-full rounded-xl border border-brand-amber-soft px-3.5 text-sm text-brand-brown focus:border-brand-orange focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
             autoFocus
           />
         </form>

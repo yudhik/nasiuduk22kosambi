@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use axum::{
+    body::Bytes,
     extract::{Path, Query, State},
     http::StatusCode,
     Json,
@@ -17,8 +18,8 @@ use crate::{
     error::{AppError, AppResult},
     models::{
         AppliedPromotionDetail, ApplyOrderPromoRequest, CreateOrderRequest, MenuItemRow,
-        OrderDetail, OrderItemDetail, OrderRow, PromotionRow, SalesChannel, StockItem,
-        VoidOrderRequest,
+        OrderDetail, OrderEditLog, OrderItemDetail, OrderRow, PayOrderRequest, PromotionRow,
+        SalesChannel, StockItem, UpdateOrderRequest, VoidOrderRequest,
     },
     AppState,
 };
@@ -398,6 +399,16 @@ pub async fn create_order(
     Ok((StatusCode::CREATED, Json(detail)))
 }
 
+fn sanitize_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
 pub async fn list_orders(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -413,6 +424,9 @@ pub async fn list_orders(
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ALL"))
         .map(|s| s.to_uppercase());
 
+    // Single read transaction ensures WAL snapshot consistency across orders, items, promos, vouchers, and edit logs
+    let mut tx = state.pool.begin().await?;
+
     let (orders, all_items): (Vec<OrderRow>, Vec<OrderItemDetail>) =
         match (status_filter, query.channel_id) {
             (Some(status), Some(cid)) => {
@@ -422,7 +436,7 @@ pub async fn list_orders(
                 .bind(&business_date)
                 .bind(&status)
                 .bind(cid)
-                .fetch_all(&state.pool)
+                .fetch_all(&mut *tx)
                 .await?;
                 let i = sqlx::query_as(
                     r#"
@@ -436,7 +450,7 @@ pub async fn list_orders(
                 .bind(&business_date)
                 .bind(&status)
                 .bind(cid)
-                .fetch_all(&state.pool)
+                .fetch_all(&mut *tx)
                 .await?;
                 (o, i)
             }
@@ -446,7 +460,7 @@ pub async fn list_orders(
                 )
                 .bind(&business_date)
                 .bind(&status)
-                .fetch_all(&state.pool)
+                .fetch_all(&mut *tx)
                 .await?;
                 let i = sqlx::query_as(
                     r#"
@@ -459,7 +473,7 @@ pub async fn list_orders(
                 )
                 .bind(&business_date)
                 .bind(&status)
-                .fetch_all(&state.pool)
+                .fetch_all(&mut *tx)
                 .await?;
                 (o, i)
             }
@@ -469,7 +483,7 @@ pub async fn list_orders(
                 )
                 .bind(&business_date)
                 .bind(cid)
-                .fetch_all(&state.pool)
+                .fetch_all(&mut *tx)
                 .await?;
                 let i = sqlx::query_as(
                     r#"
@@ -482,7 +496,7 @@ pub async fn list_orders(
                 )
                 .bind(&business_date)
                 .bind(cid)
-                .fetch_all(&state.pool)
+                .fetch_all(&mut *tx)
                 .await?;
                 (o, i)
             }
@@ -491,7 +505,7 @@ pub async fn list_orders(
                     "SELECT * FROM orders WHERE business_date = ? ORDER BY id DESC",
                 )
                 .bind(&business_date)
-                .fetch_all(&state.pool)
+                .fetch_all(&mut *tx)
                 .await?;
                 let i = sqlx::query_as(
                     r#"
@@ -503,13 +517,14 @@ pub async fn list_orders(
                     "#,
                 )
                 .bind(&business_date)
-                .fetch_all(&state.pool)
+                .fetch_all(&mut *tx)
                 .await?;
                 (o, i)
             }
         };
 
     if orders.is_empty() {
+        tx.commit().await?;
         return Ok(Json(Vec::new()));
     }
 
@@ -523,7 +538,7 @@ pub async fn list_orders(
         "#,
     )
     .bind(&business_date)
-    .fetch_all(&state.pool)
+    .fetch_all(&mut *tx)
     .await?;
 
     let all_applied_vouchers: Vec<crate::models::AppliedVoucherDetail> = sqlx::query_as(
@@ -536,7 +551,7 @@ pub async fn list_orders(
         "#,
     )
     .bind(&business_date)
-    .fetch_all(&state.pool)
+    .fetch_all(&mut *tx)
     .await?;
 
     let all_issued_vouchers: Vec<crate::models::IssuedVoucherDetail> = sqlx::query_as(
@@ -549,8 +564,23 @@ pub async fn list_orders(
         "#,
     )
     .bind(&business_date)
-    .fetch_all(&state.pool)
+    .fetch_all(&mut *tx)
     .await?;
+
+    let all_edit_logs: Vec<OrderEditLog> = sqlx::query_as(
+        r#"
+        SELECT el.*
+        FROM order_edit_logs el
+        INNER JOIN orders o ON o.id = el.order_id
+        WHERE o.business_date = ?
+        ORDER BY el.id DESC
+        "#,
+    )
+    .bind(&business_date)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
 
     let mut items_by_order: HashMap<i64, Vec<OrderItemDetail>> = HashMap::new();
     for item in all_items {
@@ -575,6 +605,11 @@ pub async fn list_orders(
         }
     }
 
+    let mut edit_logs_by_order: HashMap<i64, Vec<OrderEditLog>> = HashMap::new();
+    for el in all_edit_logs {
+        edit_logs_by_order.entry(el.order_id).or_default().push(el);
+    }
+
     let details = orders
         .into_iter()
         .map(|o| {
@@ -582,7 +617,8 @@ pub async fn list_orders(
             let promos = promos_by_order.remove(&o.id).unwrap_or_default();
             let vouchers = vouchers_by_order.remove(&o.id).unwrap_or_default();
             let issued = issued_by_order.remove(&o.id).unwrap_or_default();
-            OrderDetail::from_parts(o, items, promos, vouchers, issued)
+            let edit_logs = edit_logs_by_order.remove(&o.id).unwrap_or_default();
+            OrderDetail::from_parts(o, items, promos, vouchers, issued, edit_logs)
         })
         .collect();
 
@@ -609,12 +645,559 @@ pub async fn get_order(
     Ok(Json(detail))
 }
 
+pub async fn update_order(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<UpdateOrderRequest>,
+) -> AppResult<Json<OrderDetail>> {
+    auth.require_roles(&[Role::Cashier, Role::Owner, Role::Admin])?;
+
+    if req.items.is_empty() {
+        return Err(AppError::Validation(
+            "Nota harus memiliki minimal 1 item makanan/minuman".into(),
+        ));
+    }
+    if req.items.len() > MAX_ORDER_ITEMS {
+        return Err(AppError::Validation(format!(
+            "Jumlah baris item dalam satu nota maksimal {MAX_ORDER_ITEMS}"
+        )));
+    }
+
+    let mut requested_menu_totals: HashMap<i64, i64> = HashMap::new();
+    let mut normalized_items: Vec<(i64, i64, String)> = Vec::with_capacity(req.items.len());
+    for item in &req.items {
+        if item.quantity <= 0 || item.quantity > MAX_ITEM_QTY {
+            return Err(AppError::Validation(format!(
+                "Jumlah pesanan setiap item harus antara 1 hingga {MAX_ITEM_QTY}"
+            )));
+        }
+        let entry = requested_menu_totals.entry(item.menu_item_id).or_insert(0);
+        *entry = entry
+            .checked_add(item.quantity)
+            .ok_or_else(|| AppError::Validation("Total jumlah pesanan melebihi batas".into()))?;
+        let clean_note = sanitize_text(item.item_note.as_deref().unwrap_or(""), 200);
+        normalized_items.push((item.menu_item_id, item.quantity, clean_note));
+    }
+
+    let (today, now) = now_business_and_iso();
+    let customer_label = sanitize_text(req.customer_label.as_deref().unwrap_or(""), 120);
+    let notes = sanitize_text(req.notes.as_deref().unwrap_or(""), 500);
+    let reason = sanitize_text(req.reason.as_deref().unwrap_or(""), 500);
+
+    let mut tx = begin_write_tx(&state.pool).await?;
+
+    let order: OrderRow = sqlx::query_as("SELECT * FROM orders WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Nota #{id} tidak ditemukan")))?;
+
+    let day_status = get_store_day_status_tx(&mut tx, &order.business_date).await?;
+    if day_status == "CLOSED" {
+        return Err(AppError::Conflict(
+            "Toko untuk tanggal nota ini sudah ditutup. Nota tidak dapat diubah.".into(),
+        ));
+    }
+    if day_status == "NOT_OPENED" {
+        return Err(AppError::Conflict(
+            "Toko belum dibuka untuk tanggal nota ini. Nota tidak dapat diubah.".into(),
+        ));
+    }
+
+    match order.status.as_str() {
+        "UNPAID" => {}
+        "PAID" => {
+            return Err(AppError::Conflict(
+                "Nota yang sudah LUNAS tidak dapat diubah.".into(),
+            ))
+        }
+        "VOIDED" => {
+            return Err(AppError::Conflict(
+                "Nota yang sudah dibatalkan tidak dapat diubah.".into(),
+            ))
+        }
+        _ => return Err(AppError::Conflict("Status nota tidak valid".into())),
+    }
+
+    if let Some(expected) = req.expected_edit_version {
+        if order.edit_version != expected {
+            return Err(AppError::Conflict(
+                "Nota ini baru saja diubah oleh pengguna lain. Muat ulang daftar nota terlebih dahulu."
+                    .into(),
+            ));
+        }
+    }
+
+    let active_promo_count: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM applied_promotions WHERE order_id = ? AND status = 'APPLIED'",
+    )
+    .bind(order.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let active_voucher_count: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM applied_vouchers WHERE order_id = ? AND status = 'APPLIED'",
+    )
+    .bind(order.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if active_promo_count.0 > 0 || active_voucher_count.0 > 0 {
+        return Err(AppError::Conflict(
+            "Hapus promo atau voucher yang terpasang terlebih dahulu sebelum mengubah isi nota."
+                .into(),
+        ));
+    }
+
+    let old_items: Vec<OrderItemDetail> =
+        sqlx::query_as("SELECT * FROM order_items WHERE order_id = ? ORDER BY id ASC")
+            .bind(order.id)
+            .fetch_all(&mut *tx)
+            .await?;
+
+    // Check no-op edit (identical metadata and items)
+    let is_noop = order.customer_label == customer_label
+        && order.notes == notes
+        && old_items.len() == normalized_items.len()
+        && old_items
+            .iter()
+            .zip(normalized_items.iter())
+            .all(|(old, (mid, qty, note))| {
+                old.menu_item_id == *mid && old.quantity == *qty && old.item_note == *note
+            });
+    if is_noop {
+        let detail = crate::handlers::vouchers::load_order_detail_tx(&mut tx, order.id).await?;
+        tx.commit().await?;
+        return Ok(Json(detail));
+    }
+
+    let mut old_menu_totals: HashMap<i64, i64> = HashMap::new();
+    let mut existing_snapshots: HashMap<i64, (String, i64)> = HashMap::new();
+    for item in &old_items {
+        *old_menu_totals.entry(item.menu_item_id).or_insert(0) += item.quantity;
+        existing_snapshots
+            .entry(item.menu_item_id)
+            .or_insert_with(|| (item.menu_name_snapshot.clone(), item.unit_price_snapshot));
+    }
+
+    let old_deductions_rows: Vec<OrderStockDeductionRow> = sqlx::query_as(
+        "SELECT stock_item_id, quantity FROM order_stock_deductions WHERE order_id = ?",
+    )
+    .bind(order.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut old_deducted: HashMap<i64, i64> = HashMap::new();
+    for row in old_deductions_rows {
+        *old_deducted.entry(row.stock_item_id).or_insert(0) += row.quantity;
+    }
+
+    // Validate menus and compute new required stock totals
+    let mut menu_map: HashMap<i64, MenuItemRow> = HashMap::new();
+    let mut new_required: HashMap<i64, i64> = HashMap::new();
+    for (&menu_id, &new_total_qty) in &requested_menu_totals {
+        let menu: MenuItemRow = sqlx::query_as(
+            "SELECT id, name, category, price, is_active, created_at, updated_at FROM menu_items WHERE id = ?",
+        )
+        .bind(menu_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Menu dengan ID #{menu_id} tidak ditemukan")))?;
+
+        let old_qty = old_menu_totals.get(&menu_id).copied().unwrap_or(0);
+        if new_total_qty > old_qty && menu.is_active == 0 {
+            return Err(AppError::Validation(format!(
+                "Menu '{}' sedang tidak aktif",
+                menu.name
+            )));
+        }
+
+        let reqs: Vec<StockReqRow> = sqlx::query_as(
+            "SELECT stock_item_id, qty_per_unit FROM menu_stock_requirements WHERE menu_item_id = ?",
+        )
+        .bind(menu_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if reqs.is_empty() {
+            return Err(AppError::Validation(format!(
+                "Menu '{}' belum terhubung ke item stok manapun",
+                menu.name
+            )));
+        }
+        for r in reqs {
+            let needed = r
+                .qty_per_unit
+                .checked_mul(new_total_qty)
+                .ok_or_else(|| AppError::Validation("Jumlah stok terlalu besar".into()))?;
+            let stock_total = new_required.entry(r.stock_item_id).or_insert(0);
+            *stock_total = stock_total
+                .checked_add(needed)
+                .ok_or_else(|| AppError::Validation("Total kebutuhan stok terlalu besar".into()))?;
+        }
+
+        menu_map.insert(menu_id, menu);
+    }
+
+    // Only mutate live `stock_items.current_stock` when editing today's OPEN business day
+    let is_live_today = order.business_date == today && day_status == "OPEN";
+
+    let mut all_stock_ids: BTreeSet<i64> = BTreeSet::new();
+    all_stock_ids.extend(old_deducted.keys().copied());
+    all_stock_ids.extend(new_required.keys().copied());
+
+    let mut stock_map: HashMap<i64, StockItem> = HashMap::new();
+    for &stock_id in &all_stock_ids {
+        let stock: StockItem = sqlx::query_as("SELECT * FROM stock_items WHERE id = ?")
+            .bind(stock_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("Item stok #{stock_id} tidak ditemukan")))?;
+
+        let old_qty = old_deducted.get(&stock_id).copied().unwrap_or(0);
+        let new_qty = new_required.get(&stock_id).copied().unwrap_or(0);
+        let delta = new_qty - old_qty;
+
+        if delta > 0 && is_live_today {
+            if stock.is_active == 0 {
+                return Err(AppError::Validation(format!(
+                    "Item stok '{}' sedang tidak aktif",
+                    stock.name
+                )));
+            }
+            if stock.current_stock < delta {
+                return Err(AppError::InsufficientStock {
+                    menu_name: stock.name,
+                    available: stock.current_stock,
+                    requested: delta,
+                });
+            }
+        }
+        stock_map.insert(stock_id, stock);
+    }
+
+    // Apply net stock deltas atomically
+    for &stock_id in &all_stock_ids {
+        let stock = &stock_map[&stock_id];
+        let old_qty = old_deducted.get(&stock_id).copied().unwrap_or(0);
+        let new_qty = new_required.get(&stock_id).copied().unwrap_or(0);
+        let delta = new_qty - old_qty;
+        if delta == 0 {
+            continue;
+        }
+
+        ensure_daily_stock_snapshot(
+            &mut tx,
+            &order.business_date,
+            stock_id,
+            stock.current_stock,
+            &now,
+        )
+        .await?;
+
+        if delta > 0 {
+            let stock_after = if is_live_today {
+                let next = stock
+                    .current_stock
+                    .checked_sub(delta)
+                    .ok_or_else(|| AppError::InsufficientStock {
+                        menu_name: stock.name.clone(),
+                        available: stock.current_stock,
+                        requested: delta,
+                    })?;
+                let updated = sqlx::query(
+                    r#"
+                    UPDATE stock_items
+                    SET current_stock = current_stock - ?, updated_at = ?
+                    WHERE id = ? AND is_active = 1 AND current_stock >= ?
+                    "#,
+                )
+                .bind(delta)
+                .bind(&now)
+                .bind(stock_id)
+                .bind(delta)
+                .execute(&mut *tx)
+                .await?;
+                if updated.rows_affected() != 1 {
+                    return Err(AppError::InsufficientStock {
+                        menu_name: stock.name.clone(),
+                        available: stock.current_stock,
+                        requested: delta,
+                    });
+                }
+                next
+            } else {
+                stock.current_stock
+            };
+
+            sqlx::query(
+                r#"
+                UPDATE daily_stock_item_snapshots
+                SET sold_qty = sold_qty + ?, updated_at = ?
+                WHERE business_date = ? AND stock_item_id = ?
+                "#,
+            )
+            .bind(delta)
+            .bind(&now)
+            .bind(&order.business_date)
+            .bind(stock_id)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                r#"
+                INSERT INTO stock_item_movements (
+                    business_date, stock_item_id, order_id, movement_type, qty_delta, stock_after, note, created_at
+                )
+                VALUES (?, ?, ?, 'ORDER_DEDUCT', ?, ?, ?, ?)
+                "#,
+            )
+            .bind(&order.business_date)
+            .bind(stock_id)
+            .bind(order.id)
+            .bind(-delta)
+            .bind(stock_after)
+            .bind(format!("Edit nota {} (+{delta})", order.order_number))
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            let restore_qty = -delta;
+            let stock_after = if is_live_today {
+                let next = stock
+                    .current_stock
+                    .checked_add(restore_qty)
+                    .ok_or_else(|| AppError::Validation("Stok melebihi batas".into()))?;
+                sqlx::query("UPDATE stock_items SET current_stock = ?, updated_at = ? WHERE id = ?")
+                    .bind(next)
+                    .bind(&now)
+                    .bind(stock_id)
+                    .execute(&mut *tx)
+                    .await?;
+                next
+            } else {
+                stock.current_stock
+            };
+
+            sqlx::query(
+                r#"
+                UPDATE daily_stock_item_snapshots
+                SET sold_qty = MAX(0, sold_qty - ?), updated_at = ?
+                WHERE business_date = ? AND stock_item_id = ?
+                "#,
+            )
+            .bind(restore_qty)
+            .bind(&now)
+            .bind(&order.business_date)
+            .bind(stock_id)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                r#"
+                INSERT INTO stock_item_movements (
+                    business_date, stock_item_id, order_id, movement_type, qty_delta, stock_after, note, created_at
+                )
+                VALUES (?, ?, ?, 'ORDER_DEDUCT', ?, ?, ?, ?)
+                "#,
+            )
+            .bind(&order.business_date)
+            .bind(stock_id)
+            .bind(order.id)
+            .bind(restore_qty)
+            .bind(stock_after)
+            .bind(format!("Edit nota {} (-{restore_qty})", order.order_number))
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    // Replace order_stock_deductions with the new positive totals
+    sqlx::query("DELETE FROM order_stock_deductions WHERE order_id = ?")
+        .bind(order.id)
+        .execute(&mut *tx)
+        .await?;
+    for &stock_id in &all_stock_ids {
+        let new_qty = new_required.get(&stock_id).copied().unwrap_or(0);
+        if new_qty > 0 {
+            let stock = &stock_map[&stock_id];
+            sqlx::query(
+                r#"
+                INSERT INTO order_stock_deductions (order_id, stock_item_id, stock_name_snapshot, quantity)
+                VALUES (?, ?, ?, ?)
+                "#,
+            )
+            .bind(order.id)
+            .bind(stock_id)
+            .bind(&stock.name)
+            .bind(new_qty)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    // Replace order_items, preserving original price snapshot for existing menu_item_ids
+    let mut new_subtotal: i64 = 0;
+    let mut new_item_rows: Vec<(i64, String, i64, i64, i64, String)> =
+        Vec::with_capacity(normalized_items.len());
+    for (menu_id, qty, item_note) in &normalized_items {
+        let (name_snap, price_snap) = if let Some((n, p)) = existing_snapshots.get(menu_id) {
+            (n.clone(), *p)
+        } else {
+            let m = &menu_map[menu_id];
+            (m.name.clone(), m.price)
+        };
+        let line_subtotal = price_snap
+            .checked_mul(*qty)
+            .ok_or_else(|| AppError::Validation("Total harga melebihi batas".into()))?;
+        new_subtotal = new_subtotal
+            .checked_add(line_subtotal)
+            .ok_or_else(|| AppError::Validation("Total nota melebihi batas".into()))?;
+        new_item_rows.push((
+            *menu_id,
+            name_snap,
+            price_snap,
+            *qty,
+            line_subtotal,
+            item_note.clone(),
+        ));
+    }
+
+    sqlx::query("DELETE FROM order_items WHERE order_id = ?")
+        .bind(order.id)
+        .execute(&mut *tx)
+        .await?;
+    for (menu_id, name_snap, price_snap, qty, line_subtotal, item_note) in &new_item_rows {
+        sqlx::query(
+            r#"
+            INSERT INTO order_items (
+                order_id, menu_item_id, menu_name_snapshot, unit_price_snapshot, quantity, subtotal, item_note
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(order.id)
+        .bind(menu_id)
+        .bind(name_snap)
+        .bind(price_snap)
+        .bind(qty)
+        .bind(line_subtotal)
+        .bind(item_note)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    // Build compact human-readable diff summary
+    let mut diff_parts: Vec<String> = Vec::new();
+    let mut all_menu_ids: BTreeSet<i64> = BTreeSet::new();
+    all_menu_ids.extend(old_menu_totals.keys().copied());
+    all_menu_ids.extend(requested_menu_totals.keys().copied());
+    for mid in all_menu_ids {
+        let old_q = old_menu_totals.get(&mid).copied().unwrap_or(0);
+        let new_q = requested_menu_totals.get(&mid).copied().unwrap_or(0);
+        if old_q == new_q {
+            continue;
+        }
+        let name = existing_snapshots
+            .get(&mid)
+            .map(|(n, _)| n.as_str())
+            .or_else(|| menu_map.get(&mid).map(|m| m.name.as_str()))
+            .unwrap_or("Menu");
+        if old_q == 0 {
+            diff_parts.push(format!("+{new_q} {name}"));
+        } else if new_q == 0 {
+            diff_parts.push(format!("-{old_q} {name}"));
+        } else {
+            diff_parts.push(format!("{name}: {old_q}→{new_q}"));
+        }
+    }
+    if order.customer_label != customer_label {
+        diff_parts.push("Pelanggan diubah".to_string());
+    }
+    if order.notes != notes {
+        diff_parts.push("Catatan diubah".to_string());
+    }
+    if diff_parts.is_empty() {
+        diff_parts.push("Catatan item diubah".to_string());
+    }
+    let diff_summary: String = diff_parts.join(", ").chars().take(1000).collect();
+
+    let updated = sqlx::query(
+        r#"
+        UPDATE orders
+        SET customer_label = ?, notes = ?, subtotal_amount = ?, discount_amount = 0, total_amount = ?,
+            edit_version = edit_version + 1, updated_at = ?
+        WHERE id = ? AND status = 'UNPAID' AND edit_version = ?
+        "#,
+    )
+    .bind(&customer_label)
+    .bind(&notes)
+    .bind(new_subtotal)
+    .bind(new_subtotal)
+    .bind(&now)
+    .bind(order.id)
+    .bind(order.edit_version)
+    .execute(&mut *tx)
+    .await?;
+
+    if updated.rows_affected() != 1 {
+        return Err(AppError::Conflict(
+            "Nota ini baru saja diubah atau dibayar oleh pengguna lain. Muat ulang daftar nota."
+                .into(),
+        ));
+    }
+
+    sqlx::query(
+        r#"
+        INSERT INTO order_edit_logs (
+            order_id, edit_version, edited_by_user_id, edited_by_username,
+            reason, before_subtotal, after_subtotal, before_total, after_total,
+            diff_summary, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "#,
+    )
+    .bind(order.id)
+    .bind(order.edit_version + 1)
+    .bind(auth.id)
+    .bind(&auth.username)
+    .bind(&reason)
+    .bind(order.subtotal_amount)
+    .bind(new_subtotal)
+    .bind(order.total_amount)
+    .bind(new_subtotal)
+    .bind(&diff_summary)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+
+    let detail = crate::handlers::vouchers::load_order_detail_tx(&mut tx, order.id).await?;
+    tx.commit().await?;
+
+    tracing::info!(
+        actor = %auth.username,
+        order_id = order.id,
+        order_number = %order.order_number,
+        edit_version = detail.edit_version,
+        diff = %diff_summary,
+        "unpaid order updated"
+    );
+
+    Ok(Json(detail))
+}
+
 pub async fn pay_order(
     auth: AuthUser,
     State(state): State<AppState>,
     Path(id): Path<i64>,
+    body: Bytes,
 ) -> AppResult<Json<OrderDetail>> {
     auth.require_roles(&[Role::Cashier, Role::Owner, Role::Admin])?;
+    let expected_edit_version = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        None
+    } else {
+        let req: PayOrderRequest = serde_json::from_slice(&body)
+            .map_err(|_| AppError::Validation("Payload pembayaran tidak valid".into()))?;
+        req.expected_edit_version
+    };
     let (_today, now) = now_business_and_iso();
     let mut tx = begin_write_tx(&state.pool).await?;
 
@@ -643,11 +1226,30 @@ pub async fn pay_order(
         _ => return Err(AppError::Conflict("Status nota tidak valid".into())),
     }
 
-    sqlx::query("UPDATE orders SET status = 'PAID', paid_at = ? WHERE id = ?")
-        .bind(&now)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    if let Some(expected) = expected_edit_version {
+        if order.edit_version != expected {
+            return Err(AppError::Conflict(
+                "Nota ini baru saja diubah oleh pengguna lain. Muat ulang untuk melihat total terbaru sebelum membayar."
+                    .into(),
+            ));
+        }
+    }
+
+    let paid_res = sqlx::query(
+        "UPDATE orders SET status = 'PAID', paid_at = ? WHERE id = ? AND status = 'UNPAID' AND edit_version = ?",
+    )
+    .bind(&now)
+    .bind(id)
+    .bind(order.edit_version)
+    .execute(&mut *tx)
+    .await?;
+
+    if paid_res.rows_affected() != 1 {
+        return Err(AppError::Conflict(
+            "Nota ini baru saja berubah status atau diubah oleh pengguna lain. Muat ulang daftar nota."
+                .into(),
+        ));
+    }
 
     let updated_row: OrderRow = sqlx::query_as("SELECT * FROM orders WHERE id = ?")
         .bind(id)
