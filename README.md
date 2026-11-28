@@ -50,6 +50,10 @@ Aplikasi web POS & kontrol stok harian untuk **Nasi Uduk 22 Kosambi - Mpok Indri
 ### 5. Catat Nota (Pelayan), Kasir, Printer Thermal 58mm & Konfigurasi Struk
 - **Pelayan**: Identitas pelayan (`@username`) tampil *read-only*, tersimpan di database, dan tercetak di struk; notifikasi *toast* mengambang yang hilang otomatis saat nota berhasil dicatat.
 - **Kasir**: Pencetakan nota khusus di halaman Kasir; setelah menekan **Tandai Lunas**, muncul pilihan cepat untuk langsung cetak atau lewati.
+- **Ubah Nota Belum Bayar (`UNPAID`) & Riwayat Perubahan (`0010_order_edit_logs.sql`):**
+  - Kasir, Pemilik, dan Admin dapat langsung mengubah item, jumlah, catatan item, nama pelanggan, dan catatan nota pada nota `UNPAID` tanpa perlu membuat nota baru & membatalkan nota lama.
+  - Penyesuaian stok dihitung secara **net delta** atomik (tanpa menggelembungkan `voided_qty` dan tanpa gagal stok saat item lama tidak berubah), mempertahankan *price snapshot* item lama, mensyaratkan promo/voucher dihapus terlebih dahulu sebelum edit, serta dilengkapi proteksi konflik versi (`edit_version`) saat edit maupun bayar.
+  - Setiap perubahan otomatis tercatat di **Riwayat Perubahan** (`order_edit_logs`) lengkap dengan pelaku, waktu, ringkasan perubahan item/total, dan alasan opsional.
 - **Printer Bluetooth 58mm Tanpa Dialog (Android — Iware X583)**:
   - Formatter ESC/POS 32 karakter/baris dengan koneksi **Web Bluetooth (BLE)** (*pair* 1× di awal shift, cetak berikutnya langsung keluar tanpa dialog browser).
   - Dilengkapi dukungan **RawBT Android (58mm)** dan **Browser Print Preview** (`58mm`, `80mm`, `A4`).
@@ -84,7 +88,7 @@ Aplikasi web POS & kontrol stok harian untuk **Nasi Uduk 22 Kosambi - Mpok Indri
 ```text
 application/
 ├── backend/
-│   ├── migrations/              # Embedded SQLite migrations (0001..0009, LF-only)
+│   ├── migrations/              # Embedded SQLite migrations (0001..0010, LF-only)
 │   ├── src/
 │   │   ├── auth.rs              # Argon2id, session cookies, lockout, CLI unlock
 │   │   ├── db.rs                # SQLite WAL pool, schema & optional sample seeding
