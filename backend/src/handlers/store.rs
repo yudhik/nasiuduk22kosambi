@@ -523,6 +523,9 @@ struct BackupOrderRow {
     total_amount: i64,
     created_at: String,
     paid_at: Option<String>,
+    payment_method: Option<String>,
+    cash_received: Option<i64>,
+    change_amount: Option<i64>,
     voided_at: Option<String>,
     void_reason: Option<String>,
     channel_id: Option<i64>,
@@ -773,7 +776,8 @@ pub async fn reset_store_day(
         r#"
         SELECT id, order_number, business_date, customer_label, waiter_name, notes,
                status, subtotal_amount, discount_amount, total_amount,
-               created_at, paid_at, voided_at, void_reason,
+               created_at, paid_at, payment_method, cash_received, change_amount,
+               voided_at, void_reason,
                channel_id, channel_name_snapshot, created_by_user_id
         FROM orders
         WHERE business_date = ?
@@ -973,7 +977,7 @@ pub async fn reset_store_day(
     for o in &orders {
         let _ = writeln!(
             sql,
-            "INSERT INTO orders (id, order_number, business_date, customer_label, waiter_name, notes, status, subtotal_amount, discount_amount, total_amount, created_at, paid_at, voided_at, void_reason, channel_id, channel_name_snapshot, created_by_user_id) VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {});",
+            "INSERT INTO orders (id, order_number, business_date, customer_label, waiter_name, notes, status, subtotal_amount, discount_amount, total_amount, created_at, paid_at, payment_method, cash_received, change_amount, voided_at, void_reason, channel_id, channel_name_snapshot, created_by_user_id) VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {});",
             o.id,
             sql_text(&o.order_number),
             sql_text(&o.business_date),
@@ -986,6 +990,9 @@ pub async fn reset_store_day(
             o.total_amount,
             sql_text(&o.created_at),
             sql_opt_text(o.paid_at.as_deref()),
+            sql_opt_text(o.payment_method.as_deref()),
+            sql_opt_i64(o.cash_received),
+            sql_opt_i64(o.change_amount),
             sql_opt_text(o.voided_at.as_deref()),
             sql_opt_text(o.void_reason.as_deref()),
             sql_opt_i64(o.channel_id),
