@@ -3310,3 +3310,353 @@ async fn test_edit_unpaid_order_delta_stock_audit_and_guards() {
             .unwrap();
     assert_eq!(teh_after_void, 4);
 }
+
+#[tokio::test]
+async fn payment_methods_and_daily_reconciliation_flow() {
+    let (app, _pool, admin_cookie) = setup_app().await;
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        Some(&admin_cookie),
+        Some(json!({
+            "username": "kasir_pay",
+            "full_name": "Kasir Pay",
+            "role": "cashier",
+            "password": "Password123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _, cashier_cookie) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": "kasir_pay", "password": "Password123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cashier_cookie = cashier_cookie.unwrap();
+
+    let stk = create_stock(&app, &admin_cookie, "Nasi Uduk Pay", "porsi").await;
+    let (st, m_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/menus",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Nasi Uduk Komplit",
+            "category": "Makanan",
+            "price": 18000,
+            "stock_requirements": [{ "stock_item_id": stk.id, "qty_per_unit": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let menu: MenuItem = serde_json::from_value(m_val).unwrap();
+
+    // Open store with enough stock
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/store/open",
+        Some(&admin_cookie),
+        Some(json!({ "stocks": [{ "stock_item_id": stk.id, "initial_stock": 30 }] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Fetch regular & GoFood (auto-paid) channels
+    let (_, ch_val, _) =
+        send_json_with_cookie(&app, Method::GET, "/api/channels", Some(&cashier_cookie), None)
+            .await;
+    let channels: Vec<SalesChannel> = serde_json::from_value(ch_val).unwrap();
+    let regular_id = channels.iter().find(|c| c.code == "regular").unwrap().id;
+    let gofood_id = channels.iter().find(|c| c.is_auto_paid == 1).unwrap().id;
+
+    let create_regular = |qty: i64| {
+        let app = app.clone();
+        let cookie = cashier_cookie.clone();
+        async move {
+            let (st, val, _) = send_json_with_cookie(
+                &app,
+                Method::POST,
+                "/api/orders",
+                Some(&cookie),
+                Some(json!({
+                    "channel_id": regular_id,
+                    "items": [{ "menu_item_id": menu.id, "quantity": qty }]
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED);
+            serde_json::from_value::<OrderDetail>(val).unwrap()
+        }
+    };
+
+    // 1. Order A (Rp 36.000): validation errors then overpaid CASH (Rp 50.000 -> change Rp 14.000)
+    let order_a = create_regular(2).await;
+
+    // Invalid payment_method -> 400
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", order_a.id),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "CARD", "cash_received": 50000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Explicit CASH without cash_received -> 400
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", order_a.id),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "CASH" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Underpaid CASH -> 400
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", order_a.id),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "CASH", "cash_received": 30000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Negative CASH -> 400
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", order_a.id),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "CASH", "cash_received": -1000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Overflow bound CASH -> 400
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", order_a.id),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "CASH", "cash_received": 2_000_000_000_i64 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // QRIS with cash_received -> 400
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", order_a.id),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "QRIS", "cash_received": 36000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Valid CASH payment (Rp 50.000 -> change Rp 14.000)
+    let (st, paid_a_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", order_a.id),
+        Some(&cashier_cookie),
+        Some(json!({
+            "expected_edit_version": order_a.edit_version,
+            "payment_method": "CASH",
+            "cash_received": 50000
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let paid_a: OrderDetail = serde_json::from_value(paid_a_val).unwrap();
+    assert_eq!(paid_a.payment_method.as_deref(), Some("CASH"));
+    assert_eq!(paid_a.cash_received, Some(50000));
+    assert_eq!(paid_a.change_amount, Some(14000));
+
+    // 2. Order B (Rp 18.000 -> edited to Rp 36.000): stale expected_edit_version returns 409 BEFORE cash check
+    let order_b = create_regular(1).await;
+    let (st, edited_b_val, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/orders/{}", order_b.id),
+        Some(&cashier_cookie),
+        Some(json!({
+            "customer_label": "Meja 9",
+            "notes": "",
+            "expected_edit_version": order_b.edit_version,
+            "items": [{ "menu_item_id": menu.id, "quantity": 2 }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let edited_b: OrderDetail = serde_json::from_value(edited_b_val).unwrap();
+
+    // Pay with stale version 0 and old cash 18000 -> MUST be 409 Conflict (not 400 underpaid)
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", edited_b.id),
+        Some(&cashier_cookie),
+        Some(json!({
+            "expected_edit_version": 0,
+            "payment_method": "CASH",
+            "cash_received": 18000
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Pay Order B via QRIS with fresh edit_version -> 200, cash_received/change_amount = None
+    let (st, paid_b_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", edited_b.id),
+        Some(&cashier_cookie),
+        Some(json!({
+            "expected_edit_version": edited_b.edit_version,
+            "payment_method": "qris"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let paid_b: OrderDetail = serde_json::from_value(paid_b_val).unwrap();
+    assert_eq!(paid_b.payment_method.as_deref(), Some("QRIS"));
+    assert_eq!(paid_b.cash_received, None);
+    assert_eq!(paid_b.change_amount, None);
+
+    // 3. Order C (Rp 18.000) with 100% promo -> Rp 0 CASH with cash_received = 0 succeeds
+    let (st, promo_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/promotions",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Gratis 100%",
+            "discount_type": "PERCENT",
+            "discount_value": 100,
+            "quota_limit": 5,
+            "regular_only": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let free_promo: PromotionResponse = serde_json::from_value(promo_val).unwrap();
+
+    let order_c = create_regular(1).await;
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/promo", order_c.id),
+        Some(&cashier_cookie),
+        Some(json!({ "promo_id": free_promo.id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, paid_c_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", order_c.id),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "CASH", "cash_received": 0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let paid_c: OrderDetail = serde_json::from_value(paid_c_val).unwrap();
+    assert_eq!(paid_c.total_amount, 0);
+    assert_eq!(paid_c.payment_method.as_deref(), Some("CASH"));
+    assert_eq!(paid_c.cash_received, Some(0));
+    assert_eq!(paid_c.change_amount, Some(0));
+
+    // 4. Order D (auto-paid delivery channel, Rp 18.000) -> payment_method = None (Platform / Lainnya)
+    let (st, deliv_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/orders",
+        Some(&cashier_cookie),
+        Some(json!({
+            "channel_id": gofood_id,
+            "items": [{ "menu_item_id": menu.id, "quantity": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let order_d: OrderDetail = serde_json::from_value(deliv_val).unwrap();
+    assert_eq!(order_d.status, "PAID");
+    assert_eq!(order_d.payment_method, None);
+
+    // 5. Order E (Rp 18.000) paid CASH then VOIDED -> excluded from Cash & Paid totals
+    let order_e = create_regular(1).await;
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", order_e.id),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "CASH", "cash_received": 20000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/void", order_e.id),
+        Some(&admin_cookie),
+        Some(json!({ "reason": "Salah input" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 6. Verify Daily Report accounting identity: cash + qris + other_paid == paid_total
+    let (st, rep_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/reports/daily",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let report: DailyReportResponse = serde_json::from_value(rep_val).unwrap();
+    assert_eq!(report.revenue.cash_count, 2); // Order A (36k) + Order C (0)
+    assert_eq!(report.revenue.cash_total, 36000);
+    assert_eq!(report.revenue.qris_count, 1); // Order B (36k)
+    assert_eq!(report.revenue.qris_total, 36000);
+    assert_eq!(report.revenue.other_paid_count, 1); // Order D GoFood (18k)
+    assert_eq!(report.revenue.other_paid_total, 18000);
+    assert_eq!(
+        report.revenue.cash_total + report.revenue.qris_total + report.revenue.other_paid_total,
+        report.revenue.paid_total
+    );
+    assert_eq!(report.revenue.paid_total, 90000);
+    assert_eq!(report.revenue.paid_count, 4);
+
+    // 7. Verify CSV export contains payment method summary & columns
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/reports/daily/export.csv")
+        .header(header::COOKIE, &admin_cookie)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let csv_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let csv_text = String::from_utf8(csv_bytes.to_vec()).unwrap();
+    assert!(csv_text.contains("Pendapatan Tunai (CASH),2,36000"));
+    assert!(csv_text.contains("Pendapatan QRIS,1,36000"));
+    assert!(csv_text.contains("Pendapatan Platform / Lainnya,1,18000"));
+    assert!(csv_text.contains("Metode Bayar,Tunai Diterima (Rp),Kembalian (Rp)"));
+    assert!(csv_text.contains(",CASH,50000,14000,"));
+    assert!(csv_text.contains(",QRIS,,,"));
+}

@@ -109,6 +109,42 @@ async fn build_daily_report_in_tx(
         }
     }
 
+    let payment_rows: Vec<(Option<String>, i64, i64)> = sqlx::query_as(
+        r#"
+        SELECT payment_method, COUNT(*) as cnt, COALESCE(SUM(total_amount), 0) as total
+        FROM orders
+        WHERE business_date = ? AND status = 'PAID'
+        GROUP BY payment_method
+        "#,
+    )
+    .bind(business_date)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut cash_total = 0_i64;
+    let mut cash_count = 0_i64;
+    let mut qris_total = 0_i64;
+    let mut qris_count = 0_i64;
+    let mut other_paid_total = 0_i64;
+    let mut other_paid_count = 0_i64;
+
+    for (method, cnt, total) in payment_rows {
+        match method.as_deref() {
+            Some("CASH") => {
+                cash_count += cnt;
+                cash_total += total;
+            }
+            Some("QRIS") => {
+                qris_count += cnt;
+                qris_total += total;
+            }
+            _ => {
+                other_paid_count += cnt;
+                other_paid_total += total;
+            }
+        }
+    }
+
     let (total_portions_sold,): (i64,) = sqlx::query_as(
         r#"
         SELECT COALESCE(SUM(oi.quantity), 0)
@@ -277,6 +313,12 @@ async fn build_daily_report_in_tx(
         revenue: RevenueSummary {
             paid_total,
             paid_count,
+            cash_total,
+            cash_count,
+            qris_total,
+            qris_count,
+            other_paid_total,
+            other_paid_count,
             unpaid_total,
             unpaid_count,
             voided_total,
@@ -489,6 +531,20 @@ pub async fn export_daily_csv(
         report.revenue.paid_count, report.revenue.paid_total
     ));
     out.push_str(&format!(
+        "Pendapatan Tunai (CASH),{},{}\n",
+        report.revenue.cash_count, report.revenue.cash_total
+    ));
+    out.push_str(&format!(
+        "Pendapatan QRIS,{},{}\n",
+        report.revenue.qris_count, report.revenue.qris_total
+    ));
+    if report.revenue.other_paid_count > 0 {
+        out.push_str(&format!(
+            "Pendapatan Platform / Lainnya,{},{}\n",
+            report.revenue.other_paid_count, report.revenue.other_paid_total
+        ));
+    }
+    out.push_str(&format!(
         "Belum Dibayar (UNPAID),{},{}\n",
         report.revenue.unpaid_count, report.revenue.unpaid_total
     ));
@@ -557,13 +613,24 @@ pub async fn export_daily_csv(
     out.push('\n');
 
     out.push_str("DAFTAR NOTA\n");
-    out.push_str("Nomor Nota,Channel,Status,Pelanggan/Meja,Pelayan,Total (Rp),Waktu Buat,Waktu Bayar,Alasan Batal\n");
+    out.push_str("Nomor Nota,Channel,Status,Metode Bayar,Tunai Diterima (Rp),Kembalian (Rp),Pelanggan/Meja,Pelayan,Total (Rp),Waktu Buat,Waktu Bayar,Alasan Batal\n");
     for order in &orders {
+        let cash_received = order
+            .cash_received
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let change_amount = order
+            .change_amount
+            .map(|v| v.to_string())
+            .unwrap_or_default();
         out.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{},{}\n",
             csv_escape_text(&order.order_number),
             csv_escape_text(&order.channel_name_snapshot),
             csv_escape_text(&order.status),
+            csv_escape_text(order.payment_method.as_deref().unwrap_or("")),
+            cash_received,
+            change_amount,
             csv_escape_text(&order.customer_label),
             csv_escape_text(&order.waiter_name),
             order.total_amount,

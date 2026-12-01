@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Banknote,
   BarChart3,
   ChevronLeft,
   ChevronRight,
@@ -7,6 +8,7 @@ import {
   Download,
   History,
   Lock,
+  QrCode,
   RefreshCw,
   RotateCcw,
   Save,
@@ -577,6 +579,122 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                   {report.revenue.voided_count} nota
                 </p>
               </button>
+            </div>
+
+            {/* Payment Method Breakdown (Cash Drawer vs QRIS vs Delivery/Other) */}
+            <div className="rounded-2xl border border-brand-amber-soft bg-white p-4 shadow-sm">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-brand-brown">
+                    Rincian Metode Pembayaran (Lunas)
+                  </h3>
+                  <p className="text-[11px] text-brand-brown/65">
+                    Pisahkan uang laci kasir (Tunai) dan pembayaran non-tunai (QRIS / Platform)
+                  </p>
+                </div>
+                <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-extrabold text-emerald-800 tabular-nums">
+                  Total Lunas: {formatRupiah(report.revenue.paid_total)}
+                </span>
+              </div>
+              <div
+                className={`grid grid-cols-1 gap-3 ${
+                  report.revenue.other_paid_count > 0 ? 'sm:grid-cols-3' : 'sm:grid-cols-2'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    const cashOrders = dailyOrders.filter(
+                      (o) => o.status === 'PAID' && o.payment_method === 'CASH'
+                    );
+                    setDrilldown({
+                      kind: 'orders',
+                      title: 'Detail Pembayaran Tunai (Laci Kasir)',
+                      subtitle: `${report.business_date} • ${report.revenue.cash_count} nota • ${formatRupiah(report.revenue.cash_total)}`,
+                      orders: cashOrders,
+                      emptyText: 'Belum ada nota lunas Tunai pada tanggal ini.',
+                    });
+                  }}
+                  className="group rounded-xl border border-emerald-200 bg-emerald-50/40 p-3.5 text-left transition hover:border-emerald-400 hover:shadow-sm"
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-900">
+                      <Banknote className="h-4 w-4 text-emerald-700" />
+                      <span>Tunai (Laci Kasir)</span>
+                    </span>
+                    <ChevronRight className="h-3.5 w-3.5 text-emerald-700/60 transition group-hover:translate-x-0.5" />
+                  </div>
+                  <p className="mt-1.5 text-lg font-extrabold text-emerald-800 tabular-nums">
+                    {formatRupiah(report.revenue.cash_total)}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-emerald-900/75">
+                    {report.revenue.cash_count} nota tunai
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const qrisOrders = dailyOrders.filter(
+                      (o) => o.status === 'PAID' && o.payment_method === 'QRIS'
+                    );
+                    setDrilldown({
+                      kind: 'orders',
+                      title: 'Detail Pembayaran QRIS',
+                      subtitle: `${report.business_date} • ${report.revenue.qris_count} nota • ${formatRupiah(report.revenue.qris_total)}`,
+                      orders: qrisOrders,
+                      emptyText: 'Belum ada nota lunas QRIS pada tanggal ini.',
+                    });
+                  }}
+                  className="group rounded-xl border border-sky-200 bg-sky-50/40 p-3.5 text-left transition hover:border-sky-400 hover:shadow-sm"
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-bold text-sky-900">
+                      <QrCode className="h-4 w-4 text-sky-700" />
+                      <span>QRIS</span>
+                    </span>
+                    <ChevronRight className="h-3.5 w-3.5 text-sky-700/60 transition group-hover:translate-x-0.5" />
+                  </div>
+                  <p className="mt-1.5 text-lg font-extrabold text-sky-800 tabular-nums">
+                    {formatRupiah(report.revenue.qris_total)}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-sky-900/75">
+                    {report.revenue.qris_count} nota QRIS
+                  </p>
+                </button>
+
+                {report.revenue.other_paid_count > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const otherOrders = dailyOrders.filter(
+                        (o) => o.status === 'PAID' && !o.payment_method
+                      );
+                      setDrilldown({
+                        kind: 'orders',
+                        title: 'Detail Platform / Lainnya',
+                        subtitle: `${report.business_date} • ${report.revenue.other_paid_count} nota • ${formatRupiah(report.revenue.other_paid_total)}`,
+                        orders: otherOrders,
+                        emptyText: 'Tidak ada nota platform/lainnya pada tanggal ini.',
+                      });
+                    }}
+                    className="group rounded-xl border border-brand-amber-soft bg-brand-cream/50 p-3.5 text-left transition hover:border-brand-orange hover:shadow-sm"
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-xs font-bold text-brand-brown">
+                        Platform / Lainnya
+                      </span>
+                      <ChevronRight className="h-3.5 w-3.5 text-brand-brown/60 transition group-hover:translate-x-0.5" />
+                    </div>
+                    <p className="mt-1.5 text-lg font-extrabold text-brand-brown tabular-nums">
+                      {formatRupiah(report.revenue.other_paid_total)}
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-brand-brown/70">
+                      {report.revenue.other_paid_count} nota (GoFood/Grab/dll)
+                    </p>
+                  </button>
+                )}
+              </div>
             </div>
 
             {/* Promo Usage Summary (shown when discounts were applied today) */}

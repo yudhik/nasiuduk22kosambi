@@ -12,6 +12,7 @@ import type {
   ImportMenuCsvResponse,
   MenuItem,
   OrderDetail,
+  PayOrderPayload,
   PerformanceAnalyticsResponse,
   Promotion,
   ReceiptSettings,
@@ -420,12 +421,10 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  payOrder: (id: number, expectedEditVersion?: number) =>
+  payOrder: (id: number, payload: PayOrderPayload) =>
     request<OrderDetail>(`/api/orders/${id}/pay`, {
       method: 'POST',
-      ...(expectedEditVersion !== undefined
-        ? { body: JSON.stringify({ expected_edit_version: expectedEditVersion }) }
-        : {}),
+      body: JSON.stringify(payload),
     }),
 
   voidOrder: (id: number, reason?: string) =>

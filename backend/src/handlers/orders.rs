@@ -1184,6 +1184,8 @@ pub async fn update_order(
     Ok(Json(detail))
 }
 
+const MAX_CASH_RECEIVED: i64 = 1_000_000_000;
+
 pub async fn pay_order(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -1191,13 +1193,37 @@ pub async fn pay_order(
     body: Bytes,
 ) -> AppResult<Json<OrderDetail>> {
     auth.require_roles(&[Role::Cashier, Role::Owner, Role::Admin])?;
-    let expected_edit_version = if body.iter().all(|b| b.is_ascii_whitespace()) {
-        None
+    let req = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        PayOrderRequest {
+            expected_edit_version: None,
+            payment_method: None,
+            cash_received: None,
+        }
     } else {
-        let req: PayOrderRequest = serde_json::from_slice(&body)
-            .map_err(|_| AppError::Validation("Payload pembayaran tidak valid".into()))?;
-        req.expected_edit_version
+        serde_json::from_slice(&body)
+            .map_err(|_| AppError::Validation("Payload pembayaran tidak valid".into()))?
     };
+
+    let explicit_method = req
+        .payment_method
+        .as_deref()
+        .map(|s| s.trim().to_ascii_uppercase());
+    let payment_method: &'static str = match explicit_method.as_deref() {
+        None | Some("") | Some("CASH") => "CASH",
+        Some("QRIS") => "QRIS",
+        Some(_) => {
+            return Err(AppError::Validation(
+                "Metode pembayaran harus CASH atau QRIS".into(),
+            ));
+        }
+    };
+
+    if payment_method == "QRIS" && req.cash_received.is_some() {
+        return Err(AppError::Validation(
+            "Pembayaran QRIS tidak menerima nominal uang tunai".into(),
+        ));
+    }
+
     let (_today, now) = now_business_and_iso();
     let mut tx = begin_write_tx(&state.pool).await?;
 
@@ -1226,7 +1252,7 @@ pub async fn pay_order(
         _ => return Err(AppError::Conflict("Status nota tidak valid".into())),
     }
 
-    if let Some(expected) = expected_edit_version {
+    if let Some(expected) = req.expected_edit_version {
         if order.edit_version != expected {
             return Err(AppError::Conflict(
                 "Nota ini baru saja diubah oleh pengguna lain. Muat ulang untuk melihat total terbaru sebelum membayar."
@@ -1235,10 +1261,45 @@ pub async fn pay_order(
         }
     }
 
+    let (cash_received, change_amount): (Option<i64>, Option<i64>) = match payment_method {
+        "CASH" => {
+            let tendered = match req.cash_received {
+                Some(v) => v,
+                None if explicit_method.as_deref() == Some("CASH") => {
+                    return Err(AppError::Validation(
+                        "Masukkan nominal uang tunai yang diterima".into(),
+                    ));
+                }
+                // Backward-compatible empty/legacy payload defaults to exact cash
+                None => order.total_amount,
+            };
+            if tendered < 0 || tendered > MAX_CASH_RECEIVED {
+                return Err(AppError::Validation(
+                    "Nominal uang tunai tidak valid".into(),
+                ));
+            }
+            if tendered < order.total_amount {
+                return Err(AppError::Validation(format!(
+                    "Uang tunai (Rp {}) kurang dari total tagihan (Rp {})",
+                    tendered, order.total_amount
+                )));
+            }
+            let change = tendered
+                .checked_sub(order.total_amount)
+                .ok_or_else(|| AppError::Validation("Perhitungan kembalian tidak valid".into()))?;
+            (Some(tendered), Some(change))
+        }
+        "QRIS" => (None, None),
+        _ => unreachable!(),
+    };
+
     let paid_res = sqlx::query(
-        "UPDATE orders SET status = 'PAID', paid_at = ? WHERE id = ? AND status = 'UNPAID' AND edit_version = ?",
+        "UPDATE orders SET status = 'PAID', paid_at = ?, payment_method = ?, cash_received = ?, change_amount = ? WHERE id = ? AND status = 'UNPAID' AND edit_version = ?",
     )
     .bind(&now)
+    .bind(payment_method)
+    .bind(cash_received)
+    .bind(change_amount)
     .bind(id)
     .bind(order.edit_version)
     .execute(&mut *tx)
