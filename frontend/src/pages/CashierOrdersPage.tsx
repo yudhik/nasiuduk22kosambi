@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import {
   Ban,
+  Banknote,
   Bluetooth,
   BluetoothConnected,
   BluetoothOff,
@@ -12,6 +13,7 @@ import {
   Pencil,
   Percent,
   Printer,
+  QrCode,
   RefreshCw,
   Store,
   Tag,
@@ -22,6 +24,7 @@ import {
 import { api } from '../api/client';
 import { BottomSheet } from '../components/BottomSheet';
 import { EditOrderModal } from '../components/EditOrderModal';
+import { PayOrderModal } from '../components/PayOrderModal';
 import { VoucherScannerModal } from '../components/VoucherScannerModal';
 import type { ToastMessage } from '../components/ToastContainer';
 import type {
@@ -29,6 +32,7 @@ import type {
   MenuItem,
   OrderDetail,
   OrderStatus,
+  PayOrderPayload,
   Promotion,
   ReceiptSettings,
   SalesChannel,
@@ -83,6 +87,9 @@ export function CashierOrdersPage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
+
+  // Payment method modal (Cash / QRIS)
+  const [payTarget, setPayTarget] = useState<OrderDetail | null>(null);
 
   // Post-payment print-or-skip prompt
   const [printPromptOrder, setPrintPromptOrder] = useState<OrderDetail | null>(null);
@@ -326,17 +333,20 @@ export function CashierOrdersPage({
     }
   };
 
-  const handlePay = async (order: OrderDetail) => {
+  const handlePay = async (order: OrderDetail, payload: PayOrderPayload) => {
     try {
       setBusyId(order.id);
       setError(null);
-      const paid = await api.payOrder(order.id, order.edit_version);
+      const paid = await api.payOrder(order.id, payload);
       setOrders((prev) => prev.map((o) => (o.id === paid.id ? paid : o)));
+      setPayTarget(null);
       onOrdersChanged();
       // Offer print-or-skip choice right after payment
       setPrintPromptOrder(paid);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Gagal menandai lunas');
+      const msg = err instanceof Error ? err.message : 'Gagal menandai lunas';
+      setError(msg);
+      onToast('Pembayaran gagal', msg, 'error');
     } finally {
       setBusyId(null);
     }
@@ -679,6 +689,18 @@ export function CashierOrdersPage({
                           {order.channel_name}
                         </span>
                         {statusBadge(order.status)}
+                        {order.payment_method === 'CASH' && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-800 ring-1 ring-inset ring-emerald-200">
+                            <Banknote className="h-3 w-3" />
+                            Tunai
+                          </span>
+                        )}
+                        {order.payment_method === 'QRIS' && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-sky-50 px-2 py-0.5 text-[10px] font-bold text-sky-800 ring-1 ring-inset ring-sky-200">
+                            <QrCode className="h-3 w-3" />
+                            QRIS
+                          </span>
+                        )}
                         {order.edit_version > 0 && (
                           <span className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-bold text-sky-800">
                             <History className="h-3 w-3" />
@@ -696,6 +718,13 @@ export function CashierOrdersPage({
                       <p className="text-base font-extrabold text-brand-orange-dark tabular-nums">
                         {formatRupiah(order.total_amount)}
                       </p>
+                      {order.payment_method === 'CASH' &&
+                        order.cash_received !== null &&
+                        (order.change_amount ?? 0) > 0 && (
+                          <p className="mt-0.5 text-[11px] font-semibold text-emerald-700 tabular-nums">
+                            Kembali {formatRupiah(order.change_amount ?? 0)}
+                          </p>
+                        )}
                     </div>
                   </div>
 
@@ -836,7 +865,7 @@ export function CashierOrdersPage({
                       <button
                         type="button"
                         disabled={busyId === order.id}
-                        onClick={() => void handlePay(order)}
+                        onClick={() => setPayTarget(order)}
                         className="inline-flex h-11 flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 text-xs font-bold text-white shadow-sm hover:bg-emerald-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 focus-visible:ring-offset-1 disabled:opacity-60"
                       >
                         <CheckCircle2 className="h-4 w-4" />
@@ -1219,6 +1248,13 @@ export function CashierOrdersPage({
           />
         </form>
       </BottomSheet>
+
+      <PayOrderModal
+        order={payTarget}
+        submitting={payTarget !== null && busyId === payTarget.id}
+        onClose={() => setPayTarget(null)}
+        onConfirm={handlePay}
+      />
     </div>
   );
 }

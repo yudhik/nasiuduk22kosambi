@@ -208,6 +208,29 @@ export function ReceiptPrintView({ order, receiptSettings, onClose }: ReceiptPri
               <span>{formatRupiah(order.total_amount)}</span>
             </div>
 
+            {order.payment_method && (
+              <div className="mt-1.5 space-y-0.5 border-t border-dashed border-slate-300 pt-1.5 text-[11px]">
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Metode Bayar</span>
+                  <span className="font-bold">
+                    {order.payment_method === 'CASH' ? 'Tunai' : 'QRIS'}
+                  </span>
+                </div>
+                {order.payment_method === 'CASH' && order.cash_received !== null && (
+                  <>
+                    <div className="flex justify-between">
+                      <span className="text-slate-600">Tunai</span>
+                      <span>{formatRupiah(order.cash_received)}</span>
+                    </div>
+                    <div className="flex justify-between font-bold">
+                      <span>Kembali</span>
+                      <span>{formatRupiah(order.change_amount ?? 0)}</span>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
             {order.paid_at && (
               <div className="mt-1 flex justify-between text-[10px] text-slate-600">
                 <span>Dibayar pada</span>

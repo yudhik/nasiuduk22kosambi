@@ -652,6 +652,8 @@ pub struct UpdateOrderRequest {
 #[derive(Debug, Deserialize)]
 pub struct PayOrderRequest {
     pub expected_edit_version: Option<i64>,
+    pub payment_method: Option<String>,
+    pub cash_received: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -701,6 +703,9 @@ pub struct OrderRow {
     pub updated_at: Option<String>,
     pub created_at: String,
     pub paid_at: Option<String>,
+    pub payment_method: Option<String>,
+    pub cash_received: Option<i64>,
+    pub change_amount: Option<i64>,
     pub voided_at: Option<String>,
     pub void_reason: Option<String>,
 }
@@ -728,6 +733,9 @@ pub struct OrderDetail {
     pub edit_logs: Vec<OrderEditLog>,
     pub created_at: String,
     pub paid_at: Option<String>,
+    pub payment_method: Option<String>,
+    pub cash_received: Option<i64>,
+    pub change_amount: Option<i64>,
     pub voided_at: Option<String>,
     pub void_reason: Option<String>,
     pub items: Vec<OrderItemDetail>,
@@ -764,6 +772,9 @@ impl OrderDetail {
             edit_logs,
             created_at: order.created_at,
             paid_at: order.paid_at,
+            payment_method: order.payment_method,
+            cash_received: order.cash_received,
+            change_amount: order.change_amount,
             voided_at: order.voided_at,
             void_reason: order.void_reason,
             items,
@@ -784,6 +795,12 @@ pub struct PromoUsageSummary {
 pub struct RevenueSummary {
     pub paid_total: i64,
     pub paid_count: i64,
+    pub cash_total: i64,
+    pub cash_count: i64,
+    pub qris_total: i64,
+    pub qris_count: i64,
+    pub other_paid_total: i64,
+    pub other_paid_count: i64,
     pub unpaid_total: i64,
     pub unpaid_count: i64,
     pub voided_total: i64,

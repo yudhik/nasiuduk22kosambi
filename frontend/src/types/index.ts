@@ -318,6 +318,14 @@ export interface OrderEditLog {
   created_at: string;
 }
 
+export type PaymentMethod = 'CASH' | 'QRIS';
+
+export interface PayOrderPayload {
+  expected_edit_version?: number;
+  payment_method: PaymentMethod;
+  cash_received?: number;
+}
+
 export interface OrderDetail {
   id: number;
   order_number: string;
@@ -340,6 +348,9 @@ export interface OrderDetail {
   edit_logs: OrderEditLog[];
   created_at: string;
   paid_at: string | null;
+  payment_method: PaymentMethod | null;
+  cash_received: number | null;
+  change_amount: number | null;
   voided_at: string | null;
   void_reason: string | null;
   items: OrderItemDetail[];
@@ -377,6 +388,12 @@ export interface PromoUsageSummary {
 export interface RevenueSummary {
   paid_total: number;
   paid_count: number;
+  cash_total: number;
+  cash_count: number;
+  qris_total: number;
+  qris_count: number;
+  other_paid_total: number;
+  other_paid_count: number;
   unpaid_total: number;
   unpaid_count: number;
   voided_total: number;
