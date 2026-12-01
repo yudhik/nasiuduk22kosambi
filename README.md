@@ -49,7 +49,7 @@ Aplikasi web POS & kontrol stok harian untuk **Nasi Uduk 22 Kosambi - Mpok Indri
 
 ### 5. Catat Nota (Pelayan), Kasir, Printer Thermal 58mm & Konfigurasi Struk
 - **Pelayan**: Identitas pelayan (`@username`) tampil *read-only*, tersimpan di database, dan tercetak di struk; notifikasi *toast* mengambang yang hilang otomatis saat nota berhasil dicatat.
-- **Kasir**: Pencetakan nota khusus di halaman Kasir; setelah menekan **Tandai Lunas**, muncul pilihan cepat untuk langsung cetak atau lewati.
+- **Kasir**: Pencetakan nota khusus di halaman Kasir; menekan **Tandai Lunas** membuka modal pembayaran (**Tunai** dengan kalkulator kembalian otomatis & tombol nominal cepat *Uang Pas / 20rb / 50rb / 100rb*, atau **QRIS** konfirmasi manual), lalu menampilkan pilihan cepat untuk langsung cetak atau lewati. Metode bayar (`Tunai` / `QRIS`), nominal tunai, dan kembalian otomatis tercetak pada struk 58mm ESC/POS serta terpisah di **Laporan Harian** (**Tunai / Laci Kasir** vs **QRIS** vs **Platform / Lainnya**) dan ekspor CSV (`0011_order_payments.sql`).
 - **Ubah Nota Belum Bayar (`UNPAID`) & Riwayat Perubahan (`0010_order_edit_logs.sql`):**
   - Kasir, Pemilik, dan Admin dapat langsung mengubah item, jumlah, catatan item, nama pelanggan, dan catatan nota pada nota `UNPAID` tanpa perlu membuat nota baru & membatalkan nota lama.
   - Penyesuaian stok dihitung secara **net delta** atomik (tanpa menggelembungkan `voided_qty` dan tanpa gagal stok saat item lama tidak berubah), mempertahankan *price snapshot* item lama, mensyaratkan promo/voucher dihapus terlebih dahulu sebelum edit, serta dilengkapi proteksi konflik versi (`edit_version`) saat edit maupun bayar.

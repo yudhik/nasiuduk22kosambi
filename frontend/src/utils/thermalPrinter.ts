@@ -342,6 +342,15 @@ export function buildEscPosReceipt58mm(
   pushBytes(0x1d, 0x21, 0x00); // Normal size
   pushBytes(0x1b, 0x45, 0x00); // Bold OFF
 
+  if (order.payment_method) {
+    const methodLabel = order.payment_method === 'CASH' ? 'Tunai' : 'QRIS';
+    pushLine(padLeftRight('Metode', methodLabel, WIDTH));
+    if (order.payment_method === 'CASH' && order.cash_received !== null) {
+      pushLine(padLeftRight('Tunai', formatRpPlain(order.cash_received), WIDTH));
+      pushLine(padLeftRight('Kembali', formatRpPlain(order.change_amount ?? 0), WIDTH));
+    }
+  }
+
   if (order.paid_at) {
     pushLine(padLeftRight('Bayar', formatDateTime(order.paid_at), WIDTH));
   }
