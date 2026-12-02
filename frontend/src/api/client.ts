@@ -12,6 +12,7 @@ import type {
   ImportMenuCsvResponse,
   MenuItem,
   OrderDetail,
+  PaymentSettings,
   PayOrderPayload,
   PerformanceAnalyticsResponse,
   Promotion,
@@ -165,6 +166,18 @@ export const api = {
     review_url: string;
   }) =>
     request<ReceiptSettings>('/api/admin/receipt-settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  // Minimum Payment Settings
+  getPaymentSettings: () => request<PaymentSettings>('/api/payment-settings'),
+
+  adminUpdatePaymentSettings: (payload: {
+    min_cash_payment: number | null;
+    min_qris_payment: number | null;
+  }) =>
+    request<PaymentSettings>('/api/admin/payment-settings', {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),

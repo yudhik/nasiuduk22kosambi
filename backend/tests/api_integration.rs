@@ -9,9 +9,9 @@ use nota_digital_backend::{
     db::init_pool,
     models::{
         AdminUserSummary, AuthUserResponse, DailyExpense, DailyReportResponse,
-        ImportMenuCsvResponse, MenuItem, OrderDetail, PerformanceAnalyticsResponse,
-        PromotionResponse, ReceiptSettings, ResetStoreDayResponse, SalesChannel, StockItem,
-        StoreStatusResponse, UserSessionLog,
+        ImportMenuCsvResponse, MenuItem, OrderDetail, PaymentSettings,
+        PerformanceAnalyticsResponse, PromotionResponse, ReceiptSettings, ResetStoreDayResponse,
+        SalesChannel, StockItem, StoreStatusResponse, UserSessionLog,
     },
     AppState,
 };
@@ -3536,7 +3536,7 @@ async fn payment_methods_and_daily_reconciliation_flow() {
     assert_eq!(paid_b.cash_received, None);
     assert_eq!(paid_b.change_amount, None);
 
-    // 3. Order C (Rp 18.000) with 100% promo -> Rp 0 CASH with cash_received = 0 succeeds
+    // 3. Order C (Rp 18.000): 100% promo is rejected (no free orders), partial promo leaves Rp 8.000 CASH
     let (st, promo_val, _) = send_json_with_cookie(
         &app,
         Method::POST,
@@ -3554,13 +3554,44 @@ async fn payment_methods_and_daily_reconciliation_flow() {
     assert_eq!(st, StatusCode::CREATED);
     let free_promo: PromotionResponse = serde_json::from_value(promo_val).unwrap();
 
+    let (st, partial_promo_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/promotions",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Potong 10rb",
+            "discount_type": "FIXED",
+            "discount_value": 10000,
+            "quota_limit": 5,
+            "regular_only": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let partial_promo: PromotionResponse = serde_json::from_value(partial_promo_val).unwrap();
+
     let order_c = create_regular(1).await;
-    let (st, _, _) = send_json_with_cookie(
+    let (st, err_val, _) = send_json_with_cookie(
         &app,
         Method::POST,
         &format!("/api/orders/{}/promo", order_c.id),
         Some(&cashier_cookie),
         Some(json!({ "promo_id": free_promo.id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        err_val["error"],
+        "Total diskon melanggar ketentuan, promo atau voucher tersebut tidak dapat digunakan"
+    );
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/promo", order_c.id),
+        Some(&cashier_cookie),
+        Some(json!({ "promo_id": partial_promo.id })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -3570,14 +3601,15 @@ async fn payment_methods_and_daily_reconciliation_flow() {
         Method::POST,
         &format!("/api/orders/{}/pay", order_c.id),
         Some(&cashier_cookie),
-        Some(json!({ "payment_method": "CASH", "cash_received": 0 })),
+        Some(json!({ "payment_method": "CASH", "cash_received": 8000 })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     let paid_c: OrderDetail = serde_json::from_value(paid_c_val).unwrap();
-    assert_eq!(paid_c.total_amount, 0);
+    assert_eq!(paid_c.total_amount, 8000);
+    assert_eq!(paid_c.discount_amount, 10000);
     assert_eq!(paid_c.payment_method.as_deref(), Some("CASH"));
-    assert_eq!(paid_c.cash_received, Some(0));
+    assert_eq!(paid_c.cash_received, Some(8000));
     assert_eq!(paid_c.change_amount, Some(0));
 
     // 4. Order D (auto-paid delivery channel, Rp 18.000) -> payment_method = None (Platform / Lainnya)
@@ -3629,8 +3661,8 @@ async fn payment_methods_and_daily_reconciliation_flow() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let report: DailyReportResponse = serde_json::from_value(rep_val).unwrap();
-    assert_eq!(report.revenue.cash_count, 2); // Order A (36k) + Order C (0)
-    assert_eq!(report.revenue.cash_total, 36000);
+    assert_eq!(report.revenue.cash_count, 2); // Order A (36k) + Order C (8k)
+    assert_eq!(report.revenue.cash_total, 44000);
     assert_eq!(report.revenue.qris_count, 1); // Order B (36k)
     assert_eq!(report.revenue.qris_total, 36000);
     assert_eq!(report.revenue.other_paid_count, 1); // Order D GoFood (18k)
@@ -3639,8 +3671,10 @@ async fn payment_methods_and_daily_reconciliation_flow() {
         report.revenue.cash_total + report.revenue.qris_total + report.revenue.other_paid_total,
         report.revenue.paid_total
     );
-    assert_eq!(report.revenue.paid_total, 90000);
+    assert_eq!(report.revenue.paid_total, 98000);
     assert_eq!(report.revenue.paid_count, 4);
+    assert_eq!(report.revenue.total_discounts, 10000);
+    assert_eq!(report.revenue.discounted_orders, 1);
 
     // 7. Verify CSV export contains payment method summary & columns
     let req = Request::builder()
@@ -3653,10 +3687,418 @@ async fn payment_methods_and_daily_reconciliation_flow() {
     assert_eq!(resp.status(), StatusCode::OK);
     let csv_bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let csv_text = String::from_utf8(csv_bytes.to_vec()).unwrap();
-    assert!(csv_text.contains("Pendapatan Tunai (CASH),2,36000"));
+    assert!(csv_text.contains("Pendapatan Tunai (CASH),2,44000"));
     assert!(csv_text.contains("Pendapatan QRIS,1,36000"));
     assert!(csv_text.contains("Pendapatan Platform / Lainnya,1,18000"));
+    assert!(csv_text.contains("Total Diskon,1,10000"));
     assert!(csv_text.contains("Metode Bayar,Tunai Diterima (Rp),Kembalian (Rp)"));
+    assert!(csv_text.contains(",Diskon (Rp),Total (Rp),"));
     assert!(csv_text.contains(",CASH,50000,14000,"));
     assert!(csv_text.contains(",QRIS,,,"));
+}
+
+#[tokio::test]
+async fn discount_analytics_and_min_payment_rules_flow() {
+    let pool = init_pool("sqlite::memory:", false).await.unwrap();
+    let auth_cfg = test_auth_config(5, 15);
+    sync_env_admin(&pool, &auth_cfg).await.unwrap();
+    let app = build_router(AppState::new(pool.clone(), auth_cfg.clone()), None);
+    let (_, _, admin_cookie_opt) = login_request(&app, "superadmin", "AdminSecret123!").await;
+    let admin_cookie = admin_cookie_opt.unwrap();
+
+    // 1. Default payment settings = (1, 1)
+    let (st, ps_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/payment-settings",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ps: PaymentSettings = serde_json::from_value(ps_val).unwrap();
+    assert_eq!(ps.min_cash_payment, 1);
+    assert_eq!(ps.min_qris_payment, 1);
+
+    // 2. Non-admin cannot update payment settings
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        Some(&admin_cookie),
+        Some(json!({
+            "username": "kasir_rule",
+            "full_name": "Kasir Aturan",
+            "password": "Password123!",
+            "role": "cashier"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (_, _, cashier_cookie_opt) = login_request(&app, "kasir_rule", "Password123!").await;
+    let cashier_cookie = cashier_cookie_opt.unwrap();
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        "/api/admin/payment-settings",
+        Some(&cashier_cookie),
+        Some(json!({ "min_cash_payment": 2000, "min_qris_payment": 5000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Invalid < 1 rejected
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        "/api/admin/payment-settings",
+        Some(&admin_cookie),
+        Some(json!({ "min_cash_payment": 0, "min_qris_payment": 5000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Admin sets Tunai >= 2.000, QRIS >= 5.000
+    let (st, ps_upd_val, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        "/api/admin/payment-settings",
+        Some(&admin_cookie),
+        Some(json!({ "min_cash_payment": 2000, "min_qris_payment": 5000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ps_upd: PaymentSettings = serde_json::from_value(ps_upd_val).unwrap();
+    assert_eq!(ps_upd.min_cash_payment, 2000);
+    assert_eq!(ps_upd.min_qris_payment, 5000);
+
+    // 3. Setup stock, menus (Rp 3.000 & Rp 10.000), and open store
+    let (st, stock_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/stocks",
+        Some(&admin_cookie),
+        Some(json!({ "name": "Bahan Uji", "unit": "porsi" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let stock: StockItem = serde_json::from_value(stock_val).unwrap();
+
+    let (st, m3_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/menus",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Es Teh Uji",
+            "category": "Minuman",
+            "price": 3000,
+            "stock_requirements": [{ "stock_item_id": stock.id, "qty_per_unit": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let menu_3k: MenuItem = serde_json::from_value(m3_val).unwrap();
+
+    let (st, m10_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/menus",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Nasi Uji",
+            "category": "Makanan",
+            "price": 10000,
+            "stock_requirements": [{ "stock_item_id": stock.id, "qty_per_unit": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let menu_10k: MenuItem = serde_json::from_value(m10_val).unwrap();
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/store/open",
+        Some(&admin_cookie),
+        Some(json!({ "stocks": [{ "stock_item_id": stock.id, "initial_stock": 100 }] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 4. Order Rp 3.000 (without discount): QRIS blocked (< 5.000) with "Pilih Tunai", CASH succeeds
+    let (st, o3_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/orders",
+        Some(&cashier_cookie),
+        Some(json!({ "items": [{ "menu_item_id": menu_3k.id, "quantity": 1 }] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let order_3k: OrderDetail = serde_json::from_value(o3_val).unwrap();
+
+    let (st, qris_err, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", order_3k.id),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "QRIS" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(qris_err["error"].as_str().unwrap().contains("Pilih Tunai"));
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", order_3k.id),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "CASH", "cash_received": 5000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 5. Create promo (Rp 5.000) & static voucher (Rp 4.000)
+    let (st, p5_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/promotions",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Promo 5rb",
+            "discount_type": "FIXED",
+            "discount_value": 5000,
+            "quota_limit": 10,
+            "regular_only": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let promo_5k: PromotionResponse = serde_json::from_value(p5_val).unwrap();
+
+    let (st, p9_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/promotions",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Promo 9rb",
+            "discount_type": "FIXED",
+            "discount_value": 9000,
+            "quota_limit": 10,
+            "regular_only": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let promo_9k: PromotionResponse = serde_json::from_value(p9_val).unwrap();
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/vouchers",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Voucher 4rb",
+            "code_mode": "STATIC",
+            "static_code": "HEMAT4K",
+            "display_format": "TEXT",
+            "auto_issue_on_pay": false,
+            "issue_quota_limit": 10,
+            "discount_type": "FIXED",
+            "discount_value": 4000,
+            "redeem_quota_limit": 10,
+            "redeem_regular_only": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Order Rp 10.000: Promo 9rb leaves Rp 1.000 < min(2.000, 5.000) -> rejected, quota untouched
+    let (st, o10_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/orders",
+        Some(&cashier_cookie),
+        Some(json!({ "items": [{ "menu_item_id": menu_10k.id, "quantity": 1 }] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let order_10k: OrderDetail = serde_json::from_value(o10_val).unwrap();
+
+    let (st, err_single, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/promo", order_10k.id),
+        Some(&cashier_cookie),
+        Some(json!({ "promo_id": promo_9k.id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        err_single["error"],
+        "Total diskon melanggar ketentuan, promo atau voucher tersebut tidak dapat digunakan"
+    );
+
+    // Apply Promo 5rb (leaves Rp 5.000 >= 2.000), then Voucher 4rb -> stacked leaves Rp 1.000 < 2.000 -> rejected!
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/promo", order_10k.id),
+        Some(&cashier_cookie),
+        Some(json!({ "promo_id": promo_5k.id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, err_stack, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/voucher", order_10k.id),
+        Some(&cashier_cookie),
+        Some(json!({ "code": "HEMAT4K" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        err_stack["error"],
+        "Total diskon melanggar ketentuan, promo atau voucher tersebut tidak dapat digunakan"
+    );
+
+    // Verify voucher quota was NOT incremented
+    let (redeemed_cnt,): (i64,) =
+        sqlx::query_as("SELECT redeemed_count FROM voucher_campaigns WHERE static_code = 'HEMAT4K'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(redeemed_cnt, 0);
+
+    // Pay order_10k (total Rp 5.000) with QRIS
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", order_10k.id),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "QRIS" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 6. Mirrored check: set Tunai >= 5.000, QRIS >= 2.000 -> Rp 3.000 CASH blocked with "Pilih QRIS"
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        "/api/admin/payment-settings",
+        Some(&admin_cookie),
+        Some(json!({ "min_cash_payment": 5000, "min_qris_payment": 2000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, o10b_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/orders",
+        Some(&cashier_cookie),
+        Some(json!({ "items": [{ "menu_item_id": menu_10k.id, "quantity": 1 }] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let order_10k_b: OrderDetail = serde_json::from_value(o10b_val).unwrap();
+
+    // Redeem Voucher 4rb (leaves Rp 6.000), wait — test Rp 3.000 order for "Pilih QRIS"
+    let (st, o3b_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/orders",
+        Some(&cashier_cookie),
+        Some(json!({ "items": [{ "menu_item_id": menu_3k.id, "quantity": 1 }] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let order_3k_b: OrderDetail = serde_json::from_value(o3b_val).unwrap();
+
+    let (st, cash_err, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", order_3k_b.id),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "CASH", "cash_received": 5000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(cash_err["error"].as_str().unwrap().contains("Pilih QRIS"));
+
+    // Redeem Voucher 4rb on order_10k_b (leaves Rp 6.000) and pay QRIS
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/voucher", order_10k_b.id),
+        Some(&cashier_cookie),
+        Some(json!({ "code": "HEMAT4K" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", order_10k_b.id),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "QRIS" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 7. Reset payment settings with nulls -> reverts to (1, 1)
+    let (st, ps_null_val, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        "/api/admin/payment-settings",
+        Some(&admin_cookie),
+        Some(json!({ "min_cash_payment": null, "min_qris_payment": null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ps_null: PaymentSettings = serde_json::from_value(ps_null_val).unwrap();
+    assert_eq!(ps_null.min_cash_payment, 1);
+    assert_eq!(ps_null.min_qris_payment, 1);
+
+    // 8. Check Daily Report voucher_summary & Performance Analytics preset=all
+    let (st, rep_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/reports/daily",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rep: DailyReportResponse = serde_json::from_value(rep_val).unwrap();
+    assert_eq!(rep.revenue.total_discounts, 9000); // 5000 + 4000
+    assert_eq!(rep.revenue.discounted_orders, 2);
+    assert_eq!(rep.promo_summary.len(), 1);
+    assert_eq!(rep.voucher_summary.len(), 1);
+    assert_eq!(rep.voucher_summary[0].campaign_name, "Voucher 4rb");
+    assert_eq!(rep.voucher_summary[0].total_discount, 4000);
+
+    let (st, ana_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/analytics/performance?preset=all",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ana: PerformanceAnalyticsResponse = serde_json::from_value(ana_val).unwrap();
+    assert_eq!(ana.summary.gross_revenue, 23000); // 3000 + 10000 + 10000 (UNPAID order_3k_b excluded)
+    assert_eq!(ana.summary.total_revenue, 14000); // 3000 + 5000 + 6000
+    assert_eq!(ana.summary.total_discounts, 9000);
+    assert_eq!(ana.summary.discounted_orders, 2);
+    assert_eq!(ana.summary.promo_discount_total, 5000);
+    assert_eq!(ana.summary.voucher_discount_total, 4000);
+    assert_eq!(ana.promo_summary.len(), 1);
+    assert_eq!(ana.voucher_summary.len(), 1);
 }

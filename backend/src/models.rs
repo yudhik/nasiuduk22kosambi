@@ -210,6 +210,20 @@ pub struct ResetStoreDayResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct PaymentSettings {
+    pub min_cash_payment: i64,
+    pub min_qris_payment: i64,
+    pub updated_at: String,
+    pub updated_by_username: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdatePaymentSettingsRequest {
+    pub min_cash_payment: Option<i64>,
+    pub min_qris_payment: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct ReceiptSettings {
     pub header_text: String,
     pub footer_text: String,
@@ -791,6 +805,13 @@ pub struct PromoUsageSummary {
     pub total_discount: i64,
 }
 
+#[derive(Debug, Serialize, Deserialize, FromRow)]
+pub struct VoucherUsageSummary {
+    pub campaign_name: String,
+    pub order_count: i64,
+    pub total_discount: i64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RevenueSummary {
     pub paid_total: i64,
@@ -807,6 +828,7 @@ pub struct RevenueSummary {
     pub voided_count: i64,
     pub total_portions_sold: i64,
     pub total_discounts: i64,
+    pub discounted_orders: i64,
     pub total_expenses: i64,
     pub net_profit: i64,
 }
@@ -856,6 +878,7 @@ pub struct DailyReportResponse {
     pub sales_by_channel: Vec<ChannelSalesSummary>,
     pub sales_by_menu: Vec<MenuSalesSummary>,
     pub promo_summary: Vec<PromoUsageSummary>,
+    pub voucher_summary: Vec<VoucherUsageSummary>,
     pub expenses: Vec<DailyExpense>,
     pub stock_reconciliation: Vec<StockReconciliationRow>,
 }
@@ -884,7 +907,12 @@ pub struct StockMovement {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AnalyticsSummary {
+    pub gross_revenue: i64,
     pub total_revenue: i64,
+    pub total_discounts: i64,
+    pub discounted_orders: i64,
+    pub promo_discount_total: i64,
+    pub voucher_discount_total: i64,
     pub total_expenses: i64,
     pub net_profit: i64,
     pub total_orders: i64,
@@ -966,6 +994,8 @@ pub struct PerformanceAnalyticsResponse {
     pub peak_hours: Vec<PeakHourStat>,
     pub by_weekday: Vec<WeekdayStat>,
     pub user_order_intervals: Vec<UserOrderIntervalStat>,
+    pub promo_summary: Vec<PromoUsageSummary>,
+    pub voucher_summary: Vec<VoucherUsageSummary>,
 }
 
 // ===== Auth & User Management Models =====
