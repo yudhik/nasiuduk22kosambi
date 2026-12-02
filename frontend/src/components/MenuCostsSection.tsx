@@ -301,7 +301,7 @@ export function MenuCostsSection({ onToast }: MenuCostsSectionProps) {
                           title="Harga jual lebih rendah dari modal (jual rugi). Periksa kembali jika bukan diskon habiskan stok."
                           className="rounded-full border border-rose-300 bg-rose-100 px-2 py-0.5 text-[10px] font-extrabold text-rose-800"
                         >
-                          !!! Harga jual &lt; modal
+                          !!!
                         </span>
                       ) : null}
                     </div>
@@ -445,7 +445,7 @@ export function MenuCostsSection({ onToast }: MenuCostsSectionProps) {
                           title="Harga jual lebih rendah dari modal (jual rugi). Periksa kembali jika bukan diskon habiskan stok."
                           className="rounded-full border border-rose-300 bg-rose-100 px-2 py-0.5 text-[10px] font-extrabold text-rose-800"
                         >
-                          !!! Harga jual &lt; modal
+                          !!!
                         </span>
                       )}
                     </div>

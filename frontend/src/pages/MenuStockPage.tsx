@@ -75,6 +75,7 @@ export function MenuStockPage({
 }: MenuStockPageProps) {
   const [section, setSection] = useState<SectionTab>('menus');
   const [menus, setMenus] = useState<MenuItem[]>([]);
+  const [lossMenuIds, setLossMenuIds] = useState<Set<number>>(new Set());
   const [stocks, setStocks] = useState<StockItem[]>([]);
   const [channels, setChannels] = useState<SalesChannel[]>([]);
   const [loading, setLoading] = useState(true);
@@ -147,14 +148,25 @@ export function MenuStockPage({
     try {
       setLoading(true);
       setError(null);
-      const [mList, sList, cList] = await Promise.all([
+      const [mList, sList, cList, costData] = await Promise.all([
         api.listMenus(false),
         api.listStocks(false),
         api.listChannels(false),
+        api.listMenuCosts().catch(() => null),
       ]);
       setMenus(mList);
       setStocks(sList);
       setChannels(cList);
+      const nextLossIds = new Set<number>();
+      if (costData) {
+        for (const s of costData.single_menus) {
+          if (s.unit_profit !== null && s.unit_profit < 0) nextLossIds.add(s.menu_item_id);
+        }
+        for (const c of costData.combo_menus) {
+          if (c.computed_profit !== null && c.computed_profit < 0) nextLossIds.add(c.menu_item_id);
+        }
+      }
+      setLossMenuIds(nextLossIds);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memuat data menu & stok');
     } finally {
@@ -863,6 +875,14 @@ export function MenuStockPage({
                         {menu.is_active === 0 && (
                           <span className="rounded-full bg-stone-200 px-2 py-0.5 text-[11px] font-bold text-stone-600">
                             Nonaktif
+                          </span>
+                        )}
+                        {lossMenuIds.has(menu.id) && (
+                          <span
+                            title="Harga jual lebih rendah dari modal"
+                            className="rounded-full border border-rose-300 bg-rose-100 px-2 py-0.5 text-[11px] font-extrabold text-rose-800"
+                          >
+                            !!!
                           </span>
                         )}
                       </div>
