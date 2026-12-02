@@ -10,6 +10,7 @@ import type {
   DailyReportResponse,
   ExpenseCategory,
   ImportMenuCsvResponse,
+  MenuCostsResponse,
   MenuItem,
   OrderDetail,
   PaymentSettings,
@@ -19,6 +20,7 @@ import type {
   ReceiptSettings,
   ResetStoreDayResponse,
   SalesChannel,
+  SingleMenuCostItem,
   StockItem,
   StockMovement,
   StoreStatusResponse,
@@ -340,6 +342,15 @@ export const api = {
     request<ExpenseCategory>(`/api/expense-categories/${id}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
+    }),
+
+  // Finance: Menu Cost & Profit
+  listMenuCosts: () => request<MenuCostsResponse>('/api/finance/menu-costs'),
+
+  updateMenuCost: (menuItemId: number, cost_price: number | null) =>
+    request<SingleMenuCostItem>(`/api/finance/menu-costs/${menuItemId}`, {
+      method: 'PUT',
+      body: JSON.stringify({ cost_price }),
     }),
 
   // Promotions

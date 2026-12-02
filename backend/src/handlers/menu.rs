@@ -478,21 +478,39 @@ pub async fn update_menu(
         }
     }
 
-    sqlx::query(
-        r#"
-        UPDATE menu_items
-        SET name = ?, category = ?, price = ?, is_active = ?, updated_at = ?
-        WHERE id = ?
-        "#,
-    )
-    .bind(name)
-    .bind(&category)
-    .bind(req.price)
-    .bind(is_active)
-    .bind(&now)
-    .bind(id)
-    .execute(&mut *tx)
-    .await?;
+    if requirements.len() > 1 {
+        sqlx::query(
+            r#"
+            UPDATE menu_items
+            SET name = ?, category = ?, price = ?, is_active = ?, cost_price = NULL, updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(name)
+        .bind(&category)
+        .bind(req.price)
+        .bind(is_active)
+        .bind(&now)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            r#"
+            UPDATE menu_items
+            SET name = ?, category = ?, price = ?, is_active = ?, updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(name)
+        .bind(&category)
+        .bind(req.price)
+        .bind(is_active)
+        .bind(&now)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
 
     sqlx::query("DELETE FROM menu_stock_requirements WHERE menu_item_id = ?")
         .bind(id)

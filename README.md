@@ -10,7 +10,7 @@ Aplikasi web POS & kontrol stok harian untuk **Nasi Uduk 22 Kosambi - Mpok Indri
 - **Unified Login** dengan hierarki hak akses bertingkat (`Pelayan` → `Kasir` → `Pemilik` → `Administrator`):
   - **Pelayan (`waiter`)**: Catat Nota saja.
   - **Kasir (`cashier`)**: Catat Nota + Kasir & Daftar Nota + cetak struk 58mm.
-  - **Pemilik (`owner`)**: Catat Nota, Kasir, Menu & Stok (Buka/Tutup Toko), **Pengeluaran**, **Laporan & Analitik**, serta Void nota `PAID`.
+  - **Pemilik (`owner`)**: Catat Nota, Kasir, Menu & Stok (Buka/Tutup Toko), **Keuangan** (Pengeluaran & Modal/Untung Menu), **Laporan & Analitik**, serta Void nota `PAID`.
   - **Administrator (`admin`)**: Akses penuh termasuk **Admin (Kelola Pengguna, Riwayat Sesi, Log Keamanan, Konfigurasi Header/Footer Nota)**, membuka akun terkunci, serta **Reset & Rollback Operasional Hari Ini**.
 - **Session & Audit Keamanan**:
   - Password di-hash menggunakan **Argon2id** (dijalankan pada worker thread dengan concurrency guard).
@@ -62,11 +62,12 @@ Aplikasi web POS & kontrol stok harian untuk **Nasi Uduk 22 Kosambi - Mpok Indri
   - Pengaturan gaya baris pertama header: **Cetak Tebal (Bold + Double-Strike)** dan **Ukuran Font ESC/POS** (`Normal 1x1`, `Tinggi 1x2`, `Lebar 2x1`, `Besar 2x2`) lengkap dengan live preview 58mm.
   - **Bagian Ulasan Pelanggan (`0009_receipt_review_section.sql`):** Toggle QR Review (mis. Google Maps / IG / WhatsApp, maks. 200 karakter URL) di bawah footer struk `PAID`. Saat aktif, pemberian voucher otomatis & manual **otomatis dijeda** agar struk 58mm tidak mencetak 2 QR (penukaran voucher lama tetap berjalan normal).
 
-### 6. Pengeluaran Toko (Tab Khusus Pemilik & Admin)
-- **Bebas Status Buka/Tutup Toko**: Pemilik dan Admin dapat mencatat, mengedit, dan menghapus pengeluaran kapan saja (`BELUM BUKA`, `BUKA`, maupun `TUTUP`) dengan pemilihan **tanggal bebas (`business_date`)**.
+### 6. Keuangan Toko: Pengeluaran & Modal/Untung per Menu (Tab Khusus Pemilik & Admin)
+- **Pengeluaran Harian**: Pemilik dan Admin dapat mencatat, mengedit, dan menghapus pengeluaran kapan saja (`BELUM BUKA`, `BUKA`, maupun `TUTUP`) dengan pemilihan **tanggal bebas (`business_date`)**.
 - **Sinkronisasi Otomatis Hari Tutup**: Perubahan pengeluaran pada hari yang sudah ditutup otomatis memperbarui `total_expenses` dan `net_profit` di `store_days`.
 - **Kategori Pengeluaran Dinamis (`expense_categories`)**: Kategori dapat ditambah, diubah nama (otomatis memperbarui label pada catatan pengeluaran), dan dinonaktifkan tanpa menghapus histori.
 - **Grafik Perbandingan Persentase Kategori**: Visualisasi *stacked bar* dan rincian persentase per kategori pengeluaran beserta input nominal berpemisah ribuan.
+- **Modal & Untung per Menu (`Keuangan → Modal`, `0013_menu_cost_and_profit.sql`)**: Pemilik/Admin dapat mengisi **Modal (Rp)** atau **Untung (Rp)** untuk setiap **menu satuan** (`untung = harga_jual - modal`), sementara menu kombinasi/paket dihitung otomatis dari modal komponen penyusunnya (`menu_stock_requirements`). Nota baru menyimpan *cost snapshot* per item (`unit_cost_snapshot`), sedangkan nota lama otomatis memakai modal menu saat ini sebagai perkiraan. Kasir dan Pelayan tidak pernah melihat data modal maupun untung.
 
 ### 7. Promo Diskon Berbasis Kuota & Jadwal (Tab Khusus Pemilik & Admin)
 - **Konfigurasi Promo (Tab `Promo` untuk Pemilik & Admin):**
@@ -78,8 +79,8 @@ Aplikasi web POS & kontrol stok harian untuk **Nasi Uduk 22 Kosambi - Mpok Indri
   - **Penukaran & Pemindai Kamera:** Pada kunjungan berikutnya, Kasir memindai QR/Barcode voucher via kamera HP Android (`BarcodeDetector` + fallback foto/ketik manual) pada nota `UNPAID`; potongan otomatis diterapkan dan dapat digabung (*stack*) dengan Promo Diskon. Pembatalan nota (`VOIDED`) otomatis memulihkan voucher yang ditukar.
 
 ### 8. Laporan Harian & Analitik Performa
-- **Laporan Harian**: Navigasi stepper tanggal (`<` / `>` / Hari Ini), rekap omzet lunas, belum bayar, void, pengeluaran, **Laba Bersih**, **Rekap Promo & Voucher** (terpisah dengan drill-down nota berdiskon), rekonsiliasi stok (awal/restock/terjual/selisih opname fisik), drill-down riwayat mutasi stok, serta **Export CSV** (mencakup ringkasan **Total Diskon** dan kolom **Diskon (Rp)** per nota).
-- **Analitik Performa**: Filter rentang waktu (`Hari Ini`, `Mingguan`, `Bulan Ini`, `Pilih Rentang` maks. 3 bulan), kartu KPI **Total Diskon Diberikan** (Rp, jumlah nota lunas, % dari omzet sebelum diskon) beserta rincian terpisah **Promo Instan** vs **Voucher**, proporsi saluran penjualan, grafik tren ganda (Pendapatan vs Pengeluaran), menu terlaris & terendah, variansi stok, jam sibuk, hari tersibuk, serta **interval pembuatan nota per user**.
+- **Laporan Harian**: Navigasi stepper tanggal (`<` / `>` / Hari Ini), rekap omzet lunas, belum bayar, void, pengeluaran, **Untung Penjualan** (`Omzet Lunas - Total Modal Menu`) yang dipisahkan dari **Arus Kas Bersih** (`Omzet Lunas - Pengeluaran Harian`), kolom **Modal & Untung** per menu, **Rekap Promo & Voucher** (terpisah dengan drill-down nota berdiskon), rekonsiliasi stok (awal/restock/terjual/selisih opname fisik), drill-down riwayat mutasi stok, serta **Export CSV** (mencakup ringkasan **Total Diskon**, **Total Modal Menu**, **Untung Penjualan**, **Arus Kas Bersih**, tabel **Penjualan per Menu**, dan kolom **Diskon (Rp)** per nota).
+- **Analitik Performa**: Filter rentang waktu (`Hari Ini`, `Mingguan`, `Bulan Ini`, `Pilih Rentang` maks. 3 bulan), kartu KPI **Untung Penjualan**, **Arus Kas Bersih**, dan **Total Diskon Diberikan** (Rp, jumlah nota lunas, % dari omzet sebelum diskon) beserta rincian terpisah **Promo Instan** vs **Voucher**, modal & untung pada **Menu Terlaris / Kurang Laris**, proporsi saluran penjualan, grafik tren ganda (Pendapatan vs Pengeluaran), variansi stok, jam sibuk, hari tersibuk, serta **interval pembuatan nota per user**.
 
 ---
 

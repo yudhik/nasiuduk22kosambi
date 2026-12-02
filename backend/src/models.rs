@@ -829,6 +829,10 @@ pub struct RevenueSummary {
     pub total_portions_sold: i64,
     pub total_discounts: i64,
     pub discounted_orders: i64,
+    pub total_cost: i64,
+    pub sales_profit: i64,
+    pub unset_cost_qty: i64,
+    pub unset_cost_menu_count: i64,
     pub total_expenses: i64,
     pub net_profit: i64,
 }
@@ -844,7 +848,7 @@ pub struct ChannelSalesSummary {
     pub unpaid_revenue: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, FromRow)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct MenuSalesSummary {
     pub menu_item_id: i64,
     pub menu_name: String,
@@ -852,6 +856,10 @@ pub struct MenuSalesSummary {
     pub total_revenue: i64,
     pub paid_revenue: i64,
     pub unpaid_revenue: i64,
+    pub paid_quantity: i64,
+    pub paid_cost: i64,
+    pub paid_profit: i64,
+    pub has_unset_cost: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -913,6 +921,10 @@ pub struct AnalyticsSummary {
     pub discounted_orders: i64,
     pub promo_discount_total: i64,
     pub voucher_discount_total: i64,
+    pub total_cost: i64,
+    pub sales_profit: i64,
+    pub unset_cost_qty: i64,
+    pub unset_cost_menu_count: i64,
     pub total_expenses: i64,
     pub net_profit: i64,
     pub total_orders: i64,
@@ -929,6 +941,8 @@ pub struct DailyPerformancePoint {
     pub business_date: String,
     pub store_status: String,
     pub revenue: i64,
+    pub total_cost: i64,
+    pub sales_profit: i64,
     pub expenses: i64,
     pub net_profit: i64,
     pub order_count: i64,
@@ -1097,4 +1111,48 @@ pub struct AuthEventLog {
     pub detail: String,
     pub ip_address: String,
     pub created_at: String,
+}
+
+// ===== Finance (Menu Cost & Profit) =====
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SingleMenuCostItem {
+    pub menu_item_id: i64,
+    pub name: String,
+    pub category: String,
+    pub price: i64,
+    pub is_active: i64,
+    pub cost_price: Option<i64>,
+    pub unit_profit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ComboMenuCostItem {
+    pub menu_item_id: i64,
+    pub name: String,
+    pub category: String,
+    pub price: i64,
+    pub is_active: i64,
+    pub computed_cost_price: Option<i64>,
+    pub computed_profit: Option<i64>,
+    pub missing_components: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MenuCostSummaryCounts {
+    pub total_single_active: i64,
+    pub configured_single_active: i64,
+    pub unset_single_active: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MenuCostsResponse {
+    pub single_menus: Vec<SingleMenuCostItem>,
+    pub combo_menus: Vec<ComboMenuCostItem>,
+    pub summary: MenuCostSummaryCounts,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateMenuCostRequest {
+    pub cost_price: Option<i64>,
 }

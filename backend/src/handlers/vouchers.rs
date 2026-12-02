@@ -432,11 +432,12 @@ pub(crate) async fn load_order_detail_tx(
         .bind(order_id)
         .fetch_one(&mut **tx)
         .await?;
-    let items: Vec<OrderItemDetail> =
-        sqlx::query_as("SELECT * FROM order_items WHERE order_id = ? ORDER BY id ASC")
-            .bind(order_id)
-            .fetch_all(&mut **tx)
-            .await?;
+    let items: Vec<OrderItemDetail> = sqlx::query_as(
+        "SELECT id, order_id, menu_item_id, menu_name_snapshot, unit_price_snapshot, quantity, subtotal, item_note FROM order_items WHERE order_id = ? ORDER BY id ASC",
+    )
+    .bind(order_id)
+    .fetch_all(&mut **tx)
+    .await?;
     let applied_promos: Vec<AppliedPromotionDetail> = sqlx::query_as(
         "SELECT * FROM applied_promotions WHERE order_id = ? AND status = 'APPLIED' ORDER BY id ASC",
     )

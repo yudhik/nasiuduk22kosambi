@@ -215,6 +215,15 @@ pub fn build_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
             "/expense-categories/:id",
             put(handlers::expenses::update_expense_category),
         )
+        // Finance: Menu Cost & Profit (Owner/Admin only)
+        .route(
+            "/finance/menu-costs",
+            get(handlers::finance::list_menu_costs),
+        )
+        .route(
+            "/finance/menu-costs/:id",
+            put(handlers::finance::update_menu_cost),
+        )
         // Promotions (Quota-based discounts + recurring schedules)
         .route(
             "/promotions",

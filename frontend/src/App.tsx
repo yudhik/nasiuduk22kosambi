@@ -41,7 +41,7 @@ const ALL_NAV_ITEMS: Array<{
   { key: 'cashier', label: 'Kasir & Nota', shortLabel: 'Kasir', icon: Receipt },
   { key: 'menu', label: 'Menu & Stok', shortLabel: 'Stok', icon: Package },
   { key: 'promos', label: 'Promo', shortLabel: 'Promo', icon: Percent },
-  { key: 'expenses', label: 'Pengeluaran', shortLabel: 'Biaya', icon: Wallet },
+  { key: 'expenses', label: 'Keuangan', shortLabel: 'Keuangan', icon: Wallet },
   { key: 'report', label: 'Laporan', shortLabel: 'Laporan', icon: BarChart3 },
   { key: 'users', label: 'Admin', shortLabel: 'Admin', icon: ShieldCheck },
 ];
