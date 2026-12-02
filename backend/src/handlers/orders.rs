@@ -27,6 +27,22 @@ use crate::{
 const MAX_ORDER_ITEMS: usize = 200;
 const MAX_ITEM_QTY: i64 = 10_000;
 
+fn format_rupiah_id(amount: i64) -> String {
+    let neg = amount < 0;
+    let digits = amount.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    if neg {
+        out.push('-');
+    }
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (digits.len() - idx) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 #[derive(Debug, Deserialize)]
 pub struct OrderQuery {
     pub date: Option<String>,
@@ -1261,6 +1277,35 @@ pub async fn pay_order(
         }
     }
 
+    let (min_cash, min_qris) = crate::handlers::admin::get_payment_settings_tx(&mut tx).await?;
+    let has_discount = order.discount_amount > 0;
+    let total_fmt = format_rupiah_id(order.total_amount);
+    match payment_method {
+        "CASH" if order.total_amount < min_cash => {
+            let min_fmt = format_rupiah_id(min_cash);
+            let qris_ok = order.total_amount >= min_qris;
+            let msg = match (qris_ok, has_discount) {
+                (true, true) => format!("Total tagihan Rp {total_fmt} kurang dari minimal bayar Tunai (Rp {min_fmt}). Pilih QRIS atau hapus promo/voucher dulu."),
+                (true, false) => format!("Total tagihan Rp {total_fmt} kurang dari minimal bayar Tunai (Rp {min_fmt}). Pilih QRIS."),
+                (false, true) => format!("Total tagihan Rp {total_fmt} kurang dari minimal bayar Tunai (Rp {min_fmt}). Hapus promo/voucher dulu."),
+                (false, false) => format!("Total tagihan Rp {total_fmt} kurang dari minimal bayar Tunai (Rp {min_fmt})."),
+            };
+            return Err(AppError::Validation(msg));
+        }
+        "QRIS" if order.total_amount < min_qris => {
+            let min_fmt = format_rupiah_id(min_qris);
+            let cash_ok = order.total_amount >= min_cash;
+            let msg = match (cash_ok, has_discount) {
+                (true, true) => format!("Total tagihan Rp {total_fmt} kurang dari minimal bayar QRIS (Rp {min_fmt}). Pilih Tunai atau hapus promo/voucher dulu."),
+                (true, false) => format!("Total tagihan Rp {total_fmt} kurang dari minimal bayar QRIS (Rp {min_fmt}). Pilih Tunai."),
+                (false, true) => format!("Total tagihan Rp {total_fmt} kurang dari minimal bayar QRIS (Rp {min_fmt}). Hapus promo/voucher dulu."),
+                (false, false) => format!("Total tagihan Rp {total_fmt} kurang dari minimal bayar QRIS (Rp {min_fmt})."),
+            };
+            return Err(AppError::Validation(msg));
+        }
+        _ => {}
+    }
+
     let (cash_received, change_amount): (Option<i64>, Option<i64>) = match payment_method {
         "CASH" => {
             let tendered = match req.cash_received {
@@ -1457,6 +1502,28 @@ pub async fn apply_order_promo(
         )));
     }
 
+    let raw_discount = crate::handlers::vouchers::compute_raw_discount(
+        order.subtotal_amount,
+        &promo.discount_type,
+        promo.discount_value,
+        promo.max_discount,
+    );
+    let (existing_voucher_discount,): (i64,) = sqlx::query_as(
+        "SELECT COALESCE(SUM(discount_amount), 0) FROM applied_vouchers WHERE order_id = ? AND status = 'APPLIED'",
+    )
+    .bind(order.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let (min_cash, min_qris) = crate::handlers::admin::get_payment_settings_tx(&mut tx).await?;
+    let min_payable = min_cash.min(min_qris).max(1);
+    let combined_discount = existing_voucher_discount.saturating_add(raw_discount);
+    if order.subtotal_amount.saturating_sub(combined_discount) < min_payable {
+        return Err(AppError::Validation(
+            crate::handlers::vouchers::DISCOUNT_LIMIT_EXCEEDED_MSG.into(),
+        ));
+    }
+    let discount_amount = raw_discount;
+
     // O(1) atomic quota claim — no SELECT COUNT(*) scan inside write lock
     let claim_res = sqlx::query(
         "UPDATE promotions SET used_count = used_count + 1, updated_at = ? WHERE id = ? AND is_active = 1 AND used_count < quota_limit",
@@ -1472,13 +1539,6 @@ pub async fn apply_order_promo(
             promo.name, promo.used_count, promo.quota_limit
         )));
     }
-
-    let discount_amount = crate::handlers::vouchers::compute_discount(
-        order.subtotal_amount,
-        &promo.discount_type,
-        promo.discount_value,
-        promo.max_discount,
-    );
 
     sqlx::query(
         r#"

@@ -153,6 +153,11 @@ pub fn build_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
             put(handlers::admin::update_receipt_settings),
         )
         .route("/receipt-settings", get(handlers::admin::get_receipt_settings))
+        .route(
+            "/admin/payment-settings",
+            put(handlers::admin::update_payment_settings),
+        )
+        .route("/payment-settings", get(handlers::admin::get_payment_settings))
         // Daily Store Open / Close Lifecycle
         .route("/store/status", get(handlers::store::get_store_status))
         .route("/store/open", post(handlers::store::open_store))

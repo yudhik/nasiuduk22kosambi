@@ -21,9 +21,8 @@ use crate::{
         AnalyticsSummary, ChannelPerformanceStat, ChannelSalesSummary, DailyExpense,
         DailyPerformancePoint, DailyReportResponse, MenuSalesSummary, OrderRow, PeakHourStat,
         PerformanceAnalyticsResponse, PromoUsageSummary, RevenueSummary, StockMovement,
-        StockReconciliationRow,
-        StockVarianceSummary, StoreDayRow, UpdatePhysicalStockRequest, UserOrderIntervalStat,
-        WeekdayStat,
+        StockReconciliationRow, StockVarianceSummary, StoreDayRow, UpdatePhysicalStockRequest,
+        UserOrderIntervalStat, VoucherUsageSummary, WeekdayStat,
     },
     AppState,
 };
@@ -62,6 +61,8 @@ struct SlimOrderAnalyticsRow {
     channel_name_snapshot: String,
     waiter_name: String,
     status: String,
+    subtotal_amount: i64,
+    discount_amount: i64,
     total_amount: i64,
     created_at: String,
 }
@@ -197,8 +198,8 @@ async fn build_daily_report_in_tx(
     .fetch_all(&mut **tx)
     .await?;
 
-    let (total_discounts,): (i64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(discount_amount), 0) FROM orders WHERE business_date = ? AND status = 'PAID'",
+    let (total_discounts, discounted_orders): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(discount_amount), 0), COALESCE(SUM(CASE WHEN discount_amount > 0 THEN 1 ELSE 0 END), 0) FROM orders WHERE business_date = ? AND status = 'PAID'",
     )
     .bind(business_date)
     .fetch_one(&mut **tx)
@@ -214,6 +215,23 @@ async fn build_daily_report_in_tx(
         INNER JOIN orders o ON o.id = ap.order_id
         WHERE o.business_date = ? AND o.status = 'PAID' AND ap.status = 'APPLIED'
         GROUP BY ap.promo_name_snapshot
+        ORDER BY total_discount DESC, order_count DESC
+        "#,
+    )
+    .bind(business_date)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let voucher_summary: Vec<VoucherUsageSummary> = sqlx::query_as(
+        r#"
+        SELECT
+            av.campaign_name_snapshot AS campaign_name,
+            COUNT(*) AS order_count,
+            COALESCE(SUM(av.discount_amount), 0) AS total_discount
+        FROM applied_vouchers av
+        INNER JOIN orders o ON o.id = av.order_id
+        WHERE o.business_date = ? AND o.status = 'PAID' AND av.status = 'APPLIED'
+        GROUP BY av.campaign_name_snapshot
         ORDER BY total_discount DESC, order_count DESC
         "#,
     )
@@ -325,12 +343,14 @@ async fn build_daily_report_in_tx(
             voided_count,
             total_portions_sold,
             total_discounts,
+            discounted_orders,
             total_expenses,
             net_profit,
         },
         sales_by_channel,
         sales_by_menu,
         promo_summary,
+        voucher_summary,
         expenses,
         stock_reconciliation,
     })
@@ -553,6 +573,11 @@ pub async fn export_daily_csv(
         report.revenue.voided_count, report.revenue.voided_total
     ));
     out.push_str(&format!(
+        "Total Diskon,{},{}\n",
+        report.revenue.discounted_orders,
+        report.revenue.total_discounts
+    ));
+    out.push_str(&format!(
         "Total Pengeluaran,{},{}\n",
         report.expenses.len(),
         report.revenue.total_expenses
@@ -613,7 +638,7 @@ pub async fn export_daily_csv(
     out.push('\n');
 
     out.push_str("DAFTAR NOTA\n");
-    out.push_str("Nomor Nota,Channel,Status,Metode Bayar,Tunai Diterima (Rp),Kembalian (Rp),Pelanggan/Meja,Pelayan,Total (Rp),Waktu Buat,Waktu Bayar,Alasan Batal\n");
+    out.push_str("Nomor Nota,Channel,Status,Metode Bayar,Tunai Diterima (Rp),Kembalian (Rp),Pelanggan/Meja,Pelayan,Diskon (Rp),Total (Rp),Waktu Buat,Waktu Bayar,Alasan Batal\n");
     for order in &orders {
         let cash_received = order
             .cash_received
@@ -624,7 +649,7 @@ pub async fn export_daily_csv(
             .map(|v| v.to_string())
             .unwrap_or_default();
         out.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             csv_escape_text(&order.order_number),
             csv_escape_text(&order.channel_name_snapshot),
             csv_escape_text(&order.status),
@@ -633,6 +658,7 @@ pub async fn export_daily_csv(
             change_amount,
             csv_escape_text(&order.customer_label),
             csv_escape_text(&order.waiter_name),
+            order.discount_amount,
             order.total_amount,
             csv_escape_text(&order.created_at),
             csv_escape_text(order.paid_at.as_deref().unwrap_or("")),
@@ -715,9 +741,9 @@ fn resolve_date_range(query: &AnalyticsQuery) -> AppResult<(String, String)> {
                     "Tanggal awal tidak boleh lebih besar dari tanggal akhir".into(),
                 ));
             }
-            if (to_d - from_d).num_days() > 366 {
+            if (to_d - from_d).num_days() > 92 {
                 return Err(AppError::Validation(
-                    "Rentang tanggal analitik maksimal 366 hari".into(),
+                    "Rentang tanggal maksimal 3 bulan (92 hari)".into(),
                 ));
             }
             Ok((
@@ -761,7 +787,7 @@ pub async fn get_performance_analytics(
     // Slim column projection avoids loading notes/customer_label/void_reason into RAM
     let orders: Vec<SlimOrderAnalyticsRow> = sqlx::query_as(
         r#"
-        SELECT business_date, channel_name_snapshot, waiter_name, status, total_amount, created_at
+        SELECT business_date, channel_name_snapshot, waiter_name, status, subtotal_amount, discount_amount, total_amount, created_at
         FROM orders
         WHERE business_date BETWEEN ? AND ?
         ORDER BY business_date ASC, created_at ASC, id ASC
@@ -830,7 +856,10 @@ pub async fn get_performance_analytics(
             });
     }
 
+    let mut gross_revenue = 0_i64;
     let mut total_revenue = 0_i64;
+    let mut total_discounts = 0_i64;
+    let mut discounted_orders = 0_i64;
     let mut total_orders = 0_i64;
     let mut paid_orders = 0_i64;
     let mut voided_orders = 0_i64;
@@ -868,6 +897,11 @@ pub async fn get_performance_analytics(
         }
 
         paid_orders += 1;
+        gross_revenue += o.subtotal_amount;
+        total_discounts += o.discount_amount;
+        if o.discount_amount > 0 {
+            discounted_orders += 1;
+        }
         total_revenue += o.total_amount;
 
         let pt = daily_map
@@ -1024,6 +1058,45 @@ pub async fn get_performance_analytics(
     .fetch_all(&mut *tx)
     .await?;
 
+    let promo_summary: Vec<PromoUsageSummary> = sqlx::query_as(
+        r#"
+        SELECT
+            ap.promo_name_snapshot AS promo_name,
+            COUNT(*) AS order_count,
+            COALESCE(SUM(ap.discount_amount), 0) AS total_discount
+        FROM applied_promotions ap
+        INNER JOIN orders o ON o.id = ap.order_id
+        WHERE o.business_date BETWEEN ? AND ? AND o.status = 'PAID' AND ap.status = 'APPLIED'
+        GROUP BY ap.promo_name_snapshot
+        ORDER BY total_discount DESC, order_count DESC
+        "#,
+    )
+    .bind(&from_date)
+    .bind(&to_date)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let voucher_summary: Vec<VoucherUsageSummary> = sqlx::query_as(
+        r#"
+        SELECT
+            av.campaign_name_snapshot AS campaign_name,
+            COUNT(*) AS order_count,
+            COALESCE(SUM(av.discount_amount), 0) AS total_discount
+        FROM applied_vouchers av
+        INNER JOIN orders o ON o.id = av.order_id
+        WHERE o.business_date BETWEEN ? AND ? AND o.status = 'PAID' AND av.status = 'APPLIED'
+        GROUP BY av.campaign_name_snapshot
+        ORDER BY total_discount DESC, order_count DESC
+        "#,
+    )
+    .bind(&from_date)
+    .bind(&to_date)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let promo_discount_total: i64 = promo_summary.iter().map(|p| p.total_discount).sum();
+    let voucher_discount_total: i64 = voucher_summary.iter().map(|v| v.total_discount).sum();
+
     tx.commit().await?;
 
     let stock_summary: Vec<StockVarianceSummary> = stock_rows
@@ -1108,7 +1181,12 @@ pub async fn get_performance_analytics(
         from_date,
         to_date,
         summary: AnalyticsSummary {
+            gross_revenue,
             total_revenue,
+            total_discounts,
+            discounted_orders,
+            promo_discount_total,
+            voucher_discount_total,
             total_expenses,
             net_profit: total_revenue - total_expenses,
             total_orders,
@@ -1127,5 +1205,7 @@ pub async fn get_performance_analytics(
         peak_hours,
         by_weekday,
         user_order_intervals,
+        promo_summary,
+        voucher_summary,
     }))
 }

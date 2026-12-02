@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  Banknote,
   CheckCircle2,
   Clock,
   Edit3,
@@ -28,7 +29,11 @@ import {
   type UserRole,
   type UserSessionLog,
 } from '../types';
-import { formatDateTimeSeconds } from '../utils/format';
+import {
+  formatDateTimeSeconds,
+  formatThousandsInput,
+  parseThousandsInput,
+} from '../utils/format';
 
 interface AdminUsersPageProps {
   currentUser: AuthUser;
@@ -36,7 +41,7 @@ interface AdminUsersPageProps {
   onReceiptSettingsUpdated: (settings: ReceiptSettings) => void;
 }
 
-type AdminSection = 'users' | 'sessions' | 'events' | 'receipt';
+type AdminSection = 'users' | 'sessions' | 'events' | 'receipt' | 'payment';
 
 const ROLE_OPTIONS: Array<{ value: UserRole; label: string; desc: string }> = [
   { value: 'waiter', label: 'Pelayan', desc: 'Hanya akses Catat Nota' },
@@ -105,6 +110,17 @@ export function AdminUsersPage({
   );
   const [savingReceipt, setSavingReceipt] = useState(false);
 
+  // Minimum payment settings
+  const minCashInputId = useId();
+  const minQrisInputId = useId();
+  const [minCashInput, setMinCashInput] = useState('1');
+  const [minQrisInput, setMinQrisInput] = useState('1');
+  const [paymentUpdatedMeta, setPaymentUpdatedMeta] = useState<{
+    at: string;
+    by: string;
+  } | null>(null);
+  const [savingPayment, setSavingPayment] = useState(false);
+
   // Create user modal
   const [createOpen, setCreateOpen] = useState(false);
   const [newUsername, setNewUsername] = useState('');
@@ -128,11 +144,12 @@ export function AdminUsersPage({
       setLoading(true);
       setError(null);
       const uid = filterUserId ? Number(filterUserId) : undefined;
-      const [uList, sList, eList, rCfg, hInfo] = await Promise.all([
+      const [uList, sList, eList, rCfg, pCfg, hInfo] = await Promise.all([
         api.adminListUsers(),
         api.adminListSessions(uid, 150),
         api.adminListAuthEvents(uid, 150),
         api.getReceiptSettings(),
+        api.getPaymentSettings(),
         api.health().catch(() => null),
       ]);
       setUsers(uList);
@@ -153,6 +170,11 @@ export function AdminUsersPage({
         rCfg.updated_at ? { at: rCfg.updated_at, by: rCfg.updated_by_username } : null
       );
       onReceiptSettingsUpdated(rCfg);
+      setMinCashInput(formatThousandsInput(String(pCfg.min_cash_payment || 1)));
+      setMinQrisInput(formatThousandsInput(String(pCfg.min_qris_payment || 1)));
+      setPaymentUpdatedMeta(
+        pCfg.updated_at ? { at: pCfg.updated_at, by: pCfg.updated_by_username } : null
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memuat data pengguna');
     } finally {
@@ -209,6 +231,37 @@ export function AdminUsersPage({
       setError(err instanceof Error ? err.message : 'Gagal menyimpan pengaturan nota');
     } finally {
       setSavingReceipt(false);
+    }
+  };
+
+  const handleSavePaymentSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cashVal = minCashInput.trim() === '' ? null : parseThousandsInput(minCashInput);
+    const qrisVal = minQrisInput.trim() === '' ? null : parseThousandsInput(minQrisInput);
+    if (cashVal !== null && (!Number.isFinite(cashVal) || cashVal < 1)) {
+      setError('Minimal bayar Tunai minimal Rp 1 (atau kosongkan untuk otomatis Rp 1).');
+      return;
+    }
+    if (qrisVal !== null && (!Number.isFinite(qrisVal) || qrisVal < 1)) {
+      setError('Minimal bayar QRIS minimal Rp 1 (atau kosongkan untuk otomatis Rp 1).');
+      return;
+    }
+    try {
+      setSavingPayment(true);
+      setError(null);
+      setNotice(null);
+      const updated = await api.adminUpdatePaymentSettings({
+        min_cash_payment: cashVal,
+        min_qris_payment: qrisVal,
+      });
+      setMinCashInput(formatThousandsInput(String(updated.min_cash_payment)));
+      setMinQrisInput(formatThousandsInput(String(updated.min_qris_payment)));
+      setPaymentUpdatedMeta({ at: updated.updated_at, by: updated.updated_by_username });
+      setNotice('Pengaturan minimal pembayaran berhasil disimpan dan langsung aktif.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal menyimpan pengaturan minimal pembayaran');
+    } finally {
+      setSavingPayment(false);
     }
   };
 
@@ -467,6 +520,18 @@ export function AdminUsersPage({
           >
             <Receipt className="h-3.5 w-3.5" />
             <span>Header &amp; Footer Nota</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSection('payment')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+              section === 'payment'
+                ? 'bg-brand-orange text-white'
+                : 'text-brand-brown/75 hover:bg-brand-cream'
+            }`}
+          >
+            <Banknote className="h-3.5 w-3.5" />
+            <span>Minimal Pembayaran</span>
           </button>
         </div>
 
@@ -950,6 +1015,80 @@ export function AdminUsersPage({
             </div>
           </div>
         </div>
+      )}
+
+      {/* SECTION: MINIMUM PAYMENT SETTINGS */}
+      {section === 'payment' && (
+        <form
+          onSubmit={handleSavePaymentSettings}
+          className="max-w-xl space-y-4 rounded-2xl border border-brand-amber-soft bg-white p-4 shadow-sm sm:p-5"
+        >
+          <div>
+            <h3 className="text-sm font-extrabold text-brand-brown">
+              Pengaturan Minimal Pembayaran
+            </h3>
+            <p className="mt-0.5 text-xs text-brand-brown/70">
+              Atur batas minimal total bayar untuk masing-masing cara bayar. Jika dikosongkan, otomatis minimal Rp 1 (nota tidak boleh gratis / Rp 0).
+            </p>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label
+                htmlFor={minCashInputId}
+                className="mb-1 block text-xs font-bold text-brand-brown"
+              >
+                Minimal Bayar Tunai (Rp)
+              </label>
+              <input
+                id={minCashInputId}
+                type="text"
+                inputMode="numeric"
+                value={minCashInput}
+                onChange={(e) => setMinCashInput(formatThousandsInput(e.target.value))}
+                placeholder="1"
+                className="h-11 w-full rounded-xl border border-brand-amber-soft bg-white px-3.5 text-sm font-bold tabular-nums text-brand-brown focus:border-brand-orange focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={minQrisInputId}
+                className="mb-1 block text-xs font-bold text-brand-brown"
+              >
+                Minimal Bayar QRIS (Rp)
+              </label>
+              <input
+                id={minQrisInputId}
+                type="text"
+                inputMode="numeric"
+                value={minQrisInput}
+                onChange={(e) => setMinQrisInput(formatThousandsInput(e.target.value))}
+                placeholder="1"
+                className="h-11 w-full rounded-xl border border-brand-amber-soft bg-white px-3.5 text-sm font-bold tabular-nums text-brand-brown focus:border-brand-orange focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+              />
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-amber-200 bg-amber-50/60 px-3.5 py-2.5 text-xs text-brand-brown/85">
+            Promo atau voucher yang membuat sisa tagihan di bawah batas terendah antara Tunai dan QRIS akan langsung ditolak saat dipasang.
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <span className="text-[11px] text-brand-brown/60">
+              {paymentUpdatedMeta?.at
+                ? `Terakhir diubah ${formatDateTimeSeconds(paymentUpdatedMeta.at)} oleh @${paymentUpdatedMeta.by || 'system'}`
+                : 'Menggunakan pengaturan default (Rp 1)'}
+            </span>
+            <button
+              type="submit"
+              disabled={savingPayment}
+              className="inline-flex h-11 items-center gap-2 rounded-xl bg-brand-orange px-4 text-xs font-extrabold text-white shadow-sm hover:bg-brand-orange-dark disabled:opacity-60 sm:text-sm"
+            >
+              <Save className="h-4 w-4" />
+              <span>{savingPayment ? 'Menyimpan...' : 'Simpan Pengaturan'}</span>
+            </button>
+          </div>
+        </form>
       )}
 
       {/* CREATE USER MODAL */}

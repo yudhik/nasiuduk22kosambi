@@ -385,6 +385,19 @@ export interface PromoUsageSummary {
   total_discount: number;
 }
 
+export interface VoucherUsageSummary {
+  campaign_name: string;
+  order_count: number;
+  total_discount: number;
+}
+
+export interface PaymentSettings {
+  min_cash_payment: number;
+  min_qris_payment: number;
+  updated_at: string;
+  updated_by_username: string;
+}
+
 export interface RevenueSummary {
   paid_total: number;
   paid_count: number;
@@ -400,6 +413,7 @@ export interface RevenueSummary {
   voided_count: number;
   total_portions_sold: number;
   total_discounts: number;
+  discounted_orders: number;
   total_expenses: number;
   net_profit: number;
 }
@@ -445,6 +459,7 @@ export interface DailyReportResponse {
   sales_by_channel: ChannelSalesSummary[];
   sales_by_menu: MenuSalesSummary[];
   promo_summary: PromoUsageSummary[];
+  voucher_summary: VoucherUsageSummary[];
   expenses: DailyExpense[];
   stock_reconciliation: StockReconciliationRow[];
 }
@@ -467,13 +482,18 @@ export interface StockMovement {
   created_at: string;
 }
 
-export type AnalyticsPreset = 'today' | '7d' | '30d' | 'month' | 'custom';
+export type AnalyticsPreset = 'today' | '7d' | 'month' | 'custom';
 
 export interface PerformanceAnalyticsResponse {
   from_date: string;
   to_date: string;
   summary: {
+    gross_revenue: number;
     total_revenue: number;
+    total_discounts: number;
+    discounted_orders: number;
+    promo_discount_total: number;
+    voucher_discount_total: number;
     total_expenses: number;
     net_profit: number;
     total_orders: number;
@@ -531,6 +551,8 @@ export interface PerformanceAnalyticsResponse {
     min_interval_seconds: number | null;
     max_interval_seconds: number | null;
   }>;
+  promo_summary: PromoUsageSummary[];
+  voucher_summary: VoucherUsageSummary[];
 }
 
 export type UserRole = 'admin' | 'owner' | 'cashier' | 'waiter';
