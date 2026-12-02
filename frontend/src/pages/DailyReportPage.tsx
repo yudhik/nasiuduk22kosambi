@@ -1270,8 +1270,9 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                               className={`px-3 py-2.5 text-right font-extrabold ${
                                 m.paid_profit >= 0 ? 'text-emerald-700' : 'text-rose-700'
                               }`}
+                              title={m.paid_profit < 0 ? 'Harga jual lebih rendah dari modal' : undefined}
                             >
-                              {formatRupiah(m.paid_profit)}
+                              {m.paid_profit < 0 ? `!!! ${formatRupiah(m.paid_profit)}` : formatRupiah(m.paid_profit)}
                             </td>
                           </tr>
                         );
@@ -1779,11 +1780,12 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                                       Modal {formatRupiah(m.paid_cost)}
                                       {m.has_unset_cost ? ' *' : ''} • Untung{' '}
                                       <span
+                                        title={m.paid_profit < 0 ? 'Harga jual lebih rendah dari modal' : undefined}
                                         className={`font-bold ${
                                           m.paid_profit >= 0 ? 'text-emerald-700' : 'text-rose-700'
                                         }`}
                                       >
-                                        {formatRupiah(m.paid_profit)}
+                                        {m.paid_profit < 0 ? `!!! ${formatRupiah(m.paid_profit)}` : formatRupiah(m.paid_profit)}
                                       </span>
                                     </p>
                                   </div>
@@ -1812,11 +1814,12 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                                 Modal {formatRupiah(m.paid_cost)}
                                 {m.has_unset_cost ? ' *' : ''} • Untung{' '}
                                 <span
+                                  title={m.paid_profit < 0 ? 'Harga jual lebih rendah dari modal' : undefined}
                                   className={`font-bold ${
                                     m.paid_profit >= 0 ? 'text-emerald-700' : 'text-rose-700'
                                   }`}
                                 >
-                                  {formatRupiah(m.paid_profit)}
+                                  {m.paid_profit < 0 ? `!!! ${formatRupiah(m.paid_profit)}` : formatRupiah(m.paid_profit)}
                                 </span>
                               </p>
                             </div>

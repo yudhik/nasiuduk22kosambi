@@ -297,8 +297,11 @@ export function MenuCostsSection({ onToast }: MenuCostsSectionProps) {
                           Belum diisi
                         </span>
                       ) : isLoss ? (
-                        <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-700">
-                          Rugi
+                        <span
+                          title="Harga jual lebih rendah dari modal (jual rugi). Periksa kembali jika bukan diskon habiskan stok."
+                          className="rounded-full border border-rose-300 bg-rose-100 px-2 py-0.5 text-[10px] font-extrabold text-rose-800"
+                        >
+                          !!! Harga jual &lt; modal
                         </span>
                       ) : null}
                     </div>
@@ -435,8 +438,18 @@ export function MenuCostsSection({ onToast }: MenuCostsSectionProps) {
               {data.combo_menus.map((c) => (
                 <div key={c.menu_item_id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
                   <div>
-                    <span className="font-bold text-brand-brown">{c.name}</span>
-                    <span className="ml-2 text-brand-brown/70">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-bold text-brand-brown">{c.name}</span>
+                      {c.computed_profit !== null && c.computed_profit < 0 && (
+                        <span
+                          title="Harga jual lebih rendah dari modal (jual rugi). Periksa kembali jika bukan diskon habiskan stok."
+                          className="rounded-full border border-rose-300 bg-rose-100 px-2 py-0.5 text-[10px] font-extrabold text-rose-800"
+                        >
+                          !!! Harga jual &lt; modal
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-brand-brown/70">
                       Harga Jual: {formatRupiah(c.price)}
                     </span>
                     {c.missing_components.length > 0 && (
