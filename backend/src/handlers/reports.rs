@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::{
     extract::{Query, State},
@@ -178,25 +178,120 @@ async fn build_daily_report_in_tx(
     .fetch_all(&mut **tx)
     .await?;
 
-    let sales_by_menu: Vec<MenuSalesSummary> = sqlx::query_as(
+    let effective_costs = crate::handlers::finance::resolve_effective_menu_costs_conn(&mut **tx).await?;
+
+    #[derive(Debug, FromRow)]
+    struct DailyMenuCostRow {
+        menu_item_id: i64,
+        menu_name: String,
+        status: String,
+        unit_cost_snapshot: Option<i64>,
+        qty: i64,
+        subtotal: i64,
+    }
+
+    let menu_item_rows: Vec<DailyMenuCostRow> = sqlx::query_as(
         r#"
         SELECT
             oi.menu_item_id,
             oi.menu_name_snapshot AS menu_name,
-            COALESCE(SUM(oi.quantity), 0) AS quantity_sold,
-            COALESCE(SUM(oi.subtotal), 0) AS total_revenue,
-            COALESCE(SUM(CASE WHEN o.status = 'PAID' THEN oi.subtotal ELSE 0 END), 0) AS paid_revenue,
-            COALESCE(SUM(CASE WHEN o.status = 'UNPAID' THEN oi.subtotal ELSE 0 END), 0) AS unpaid_revenue
+            o.status,
+            oi.unit_cost_snapshot,
+            COALESCE(SUM(oi.quantity), 0) AS qty,
+            COALESCE(SUM(oi.subtotal), 0) AS subtotal
         FROM order_items oi
         INNER JOIN orders o ON o.id = oi.order_id
         WHERE o.business_date = ? AND o.status != 'VOIDED'
-        GROUP BY oi.menu_item_id, oi.menu_name_snapshot
-        ORDER BY quantity_sold DESC, total_revenue DESC
+        GROUP BY oi.menu_item_id, oi.menu_name_snapshot, o.status, oi.unit_cost_snapshot
         "#,
     )
     .bind(business_date)
     .fetch_all(&mut **tx)
     .await?;
+
+    struct MenuAgg {
+        menu_item_id: i64,
+        menu_name: String,
+        quantity_sold: i64,
+        total_revenue: i64,
+        paid_revenue: i64,
+        unpaid_revenue: i64,
+        paid_quantity: i64,
+        paid_cost: i64,
+        has_unset_cost: bool,
+    }
+
+    let mut menu_agg_map: HashMap<(i64, String), MenuAgg> = HashMap::new();
+    let mut total_cost = 0_i64;
+    let mut unset_cost_qty = 0_i64;
+    let mut unset_cost_menus: HashSet<(i64, String)> = HashSet::new();
+
+    for row in menu_item_rows {
+        let entry = menu_agg_map
+            .entry((row.menu_item_id, row.menu_name.clone()))
+            .or_insert_with(|| MenuAgg {
+                menu_item_id: row.menu_item_id,
+                menu_name: row.menu_name.clone(),
+                quantity_sold: 0,
+                total_revenue: 0,
+                paid_revenue: 0,
+                unpaid_revenue: 0,
+                paid_quantity: 0,
+                paid_cost: 0,
+                has_unset_cost: false,
+            });
+        entry.quantity_sold += row.qty;
+        entry.total_revenue += row.subtotal;
+
+        if row.status == "PAID" {
+            entry.paid_revenue += row.subtotal;
+            entry.paid_quantity += row.qty;
+            let unit_cost = row.unit_cost_snapshot.or_else(|| {
+                effective_costs
+                    .get(&row.menu_item_id)
+                    .and_then(|c| c.cost_price)
+            });
+            match unit_cost {
+                Some(c) => {
+                    let row_cost = c.saturating_mul(row.qty);
+                    entry.paid_cost = entry.paid_cost.saturating_add(row_cost);
+                    total_cost = total_cost.saturating_add(row_cost);
+                }
+                None => {
+                    entry.has_unset_cost = true;
+                    unset_cost_qty += row.qty;
+                    unset_cost_menus.insert((row.menu_item_id, row.menu_name));
+                }
+            }
+        } else if row.status == "UNPAID" {
+            entry.unpaid_revenue += row.subtotal;
+        }
+    }
+
+    let mut sales_by_menu: Vec<MenuSalesSummary> = menu_agg_map
+        .into_values()
+        .map(|m| MenuSalesSummary {
+            menu_item_id: m.menu_item_id,
+            menu_name: m.menu_name,
+            quantity_sold: m.quantity_sold,
+            total_revenue: m.total_revenue,
+            paid_revenue: m.paid_revenue,
+            unpaid_revenue: m.unpaid_revenue,
+            paid_quantity: m.paid_quantity,
+            paid_cost: m.paid_cost,
+            paid_profit: m.paid_revenue.saturating_sub(m.paid_cost),
+            has_unset_cost: m.has_unset_cost,
+        })
+        .collect();
+    sales_by_menu.sort_by(|a, b| {
+        b.quantity_sold
+            .cmp(&a.quantity_sold)
+            .then_with(|| b.total_revenue.cmp(&a.total_revenue))
+            .then_with(|| a.menu_name.cmp(&b.menu_name))
+    });
+
+    let sales_profit = paid_total.saturating_sub(total_cost);
+    let unset_cost_menu_count = unset_cost_menus.len() as i64;
 
     let (total_discounts, discounted_orders): (i64, i64) = sqlx::query_as(
         "SELECT COALESCE(SUM(discount_amount), 0), COALESCE(SUM(CASE WHEN discount_amount > 0 THEN 1 ELSE 0 END), 0) FROM orders WHERE business_date = ? AND status = 'PAID'",
@@ -344,6 +439,10 @@ async fn build_daily_report_in_tx(
             total_portions_sold,
             total_discounts,
             discounted_orders,
+            total_cost,
+            sales_profit,
+            unset_cost_qty,
+            unset_cost_menu_count,
             total_expenses,
             net_profit,
         },
@@ -578,11 +677,33 @@ pub async fn export_daily_csv(
         report.revenue.total_discounts
     ));
     out.push_str(&format!(
+        "Total Modal Menu,,{}\n",
+        report.revenue.total_cost
+    ));
+    out.push_str(&format!(
+        "Untung Penjualan,,{}\n",
+        report.revenue.sales_profit
+    ));
+    out.push_str(&format!(
         "Total Pengeluaran,{},{}\n",
         report.expenses.len(),
         report.revenue.total_expenses
     ));
-    out.push_str(&format!("Laba Bersih,,{}\n\n", report.revenue.net_profit));
+    out.push_str(&format!("Arus Kas Bersih,,{}\n\n", report.revenue.net_profit));
+
+    out.push_str("PENJUALAN PER MENU\n");
+    out.push_str("Menu,Terjual (Lunas),Omzet Lunas (Rp),Modal (Rp),Untung (Rp)\n");
+    for m in &report.sales_by_menu {
+        out.push_str(&format!(
+            "{},{},{},{},{}\n",
+            csv_escape_text(&m.menu_name),
+            m.paid_quantity,
+            m.paid_revenue,
+            m.paid_cost,
+            m.paid_profit,
+        ));
+    }
+    out.push('\n');
 
     out.push_str("PENJUALAN PER CHANNEL\n");
     out.push_str("Channel,Jumlah Nota,Lunas,Belum Bayar,Total (Rp)\n");
@@ -832,6 +953,8 @@ pub async fn get_performance_analytics(
                 business_date: date.clone(),
                 store_status: day.status.clone(),
                 revenue: 0,
+                total_cost: 0,
+                sales_profit: 0,
                 expenses: exp,
                 net_profit: -exp,
                 order_count: 0,
@@ -849,6 +972,8 @@ pub async fn get_performance_analytics(
                     .map(|d| d.status.clone())
                     .unwrap_or_else(|| "NOT_OPENED".to_string()),
                 revenue: 0,
+                total_cost: 0,
+                sales_profit: 0,
                 expenses: exp_amt,
                 net_profit: -exp_amt,
                 order_count: 0,
@@ -913,6 +1038,8 @@ pub async fn get_performance_analytics(
                     .map(|d| d.status.clone())
                     .unwrap_or_else(|| "OPEN".to_string()),
                 revenue: 0,
+                total_cost: 0,
+                sales_profit: 0,
                 expenses: *exp_by_date.get(&o.business_date).unwrap_or(&0),
                 net_profit: 0,
                 order_count: 0,
@@ -941,6 +1068,117 @@ pub async fn get_performance_analytics(
             we.1 += o.total_amount;
         }
     }
+
+    let effective_costs = crate::handlers::finance::resolve_effective_menu_costs_conn(&mut *tx).await?;
+
+    #[derive(Debug, FromRow)]
+    struct AnalyticsMenuCostRow {
+        business_date: String,
+        menu_item_id: i64,
+        menu_name: String,
+        unit_cost_snapshot: Option<i64>,
+        qty: i64,
+        subtotal: i64,
+    }
+
+    let analytics_menu_rows: Vec<AnalyticsMenuCostRow> = sqlx::query_as(
+        r#"
+        SELECT
+            o.business_date,
+            oi.menu_item_id,
+            oi.menu_name_snapshot AS menu_name,
+            oi.unit_cost_snapshot,
+            COALESCE(SUM(oi.quantity), 0) AS qty,
+            COALESCE(SUM(oi.subtotal), 0) AS subtotal
+        FROM order_items oi
+        INNER JOIN orders o ON o.id = oi.order_id
+        WHERE o.business_date BETWEEN ? AND ? AND o.status = 'PAID'
+        GROUP BY o.business_date, oi.menu_item_id, oi.menu_name_snapshot, oi.unit_cost_snapshot
+        "#,
+    )
+    .bind(&from_date)
+    .bind(&to_date)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    struct AnalyticsMenuAgg {
+        menu_item_id: i64,
+        menu_name: String,
+        qty: i64,
+        revenue: i64,
+        cost: i64,
+        has_unset_cost: bool,
+    }
+
+    let mut analytics_menu_map: HashMap<(i64, String), AnalyticsMenuAgg> = HashMap::new();
+    let mut total_cost = 0_i64;
+    let mut unset_cost_qty = 0_i64;
+    let mut unset_cost_menus: HashSet<(i64, String)> = HashSet::new();
+
+    for row in analytics_menu_rows {
+        let unit_cost = row.unit_cost_snapshot.or_else(|| {
+            effective_costs
+                .get(&row.menu_item_id)
+                .and_then(|c| c.cost_price)
+        });
+        let entry = analytics_menu_map
+            .entry((row.menu_item_id, row.menu_name.clone()))
+            .or_insert_with(|| AnalyticsMenuAgg {
+                menu_item_id: row.menu_item_id,
+                menu_name: row.menu_name.clone(),
+                qty: 0,
+                revenue: 0,
+                cost: 0,
+                has_unset_cost: false,
+            });
+        entry.qty += row.qty;
+        entry.revenue += row.subtotal;
+
+        match unit_cost {
+            Some(c) => {
+                let row_cost = c.saturating_mul(row.qty);
+                entry.cost = entry.cost.saturating_add(row_cost);
+                total_cost = total_cost.saturating_add(row_cost);
+                if let Some(pt) = daily_map.get_mut(&row.business_date) {
+                    pt.total_cost = pt.total_cost.saturating_add(row_cost);
+                }
+            }
+            None => {
+                entry.has_unset_cost = true;
+                unset_cost_qty += row.qty;
+                unset_cost_menus.insert((row.menu_item_id, row.menu_name));
+            }
+        }
+    }
+
+    for pt in daily_map.values_mut() {
+        pt.sales_profit = pt.revenue.saturating_sub(pt.total_cost);
+    }
+
+    let mut all_menu_sales: Vec<MenuSalesSummary> = analytics_menu_map
+        .into_values()
+        .map(|m| MenuSalesSummary {
+            menu_item_id: m.menu_item_id,
+            menu_name: m.menu_name,
+            quantity_sold: m.qty,
+            total_revenue: m.revenue,
+            paid_revenue: m.revenue,
+            unpaid_revenue: 0,
+            paid_quantity: m.qty,
+            paid_cost: m.cost,
+            paid_profit: m.revenue.saturating_sub(m.cost),
+            has_unset_cost: m.has_unset_cost,
+        })
+        .collect();
+    all_menu_sales.sort_by(|a, b| {
+        b.quantity_sold
+            .cmp(&a.quantity_sold)
+            .then_with(|| b.total_revenue.cmp(&a.total_revenue))
+            .then_with(|| a.menu_name.cmp(&b.menu_name))
+    });
+
+    let sales_profit = total_revenue.saturating_sub(total_cost);
+    let unset_cost_menu_count = unset_cost_menus.len() as i64;
 
     let daily_trend: Vec<DailyPerformancePoint> = daily_map.into_values().collect();
     let total_expenses: i64 = exp_by_date.values().sum();
@@ -974,27 +1212,6 @@ pub async fn get_performance_analytics(
             .then_with(|| b.order_count.cmp(&a.order_count))
     });
 
-    let all_menu_sales: Vec<MenuSalesSummary> = sqlx::query_as(
-        r#"
-        SELECT
-            oi.menu_item_id,
-            oi.menu_name_snapshot AS menu_name,
-            COALESCE(SUM(oi.quantity), 0) AS quantity_sold,
-            COALESCE(SUM(oi.subtotal), 0) AS total_revenue,
-            COALESCE(SUM(oi.subtotal), 0) AS paid_revenue,
-            0 AS unpaid_revenue
-        FROM order_items oi
-        INNER JOIN orders o ON o.id = oi.order_id
-        WHERE o.business_date BETWEEN ? AND ? AND o.status = 'PAID'
-        GROUP BY oi.menu_item_id, oi.menu_name_snapshot
-        ORDER BY quantity_sold DESC, total_revenue DESC
-        "#,
-    )
-    .bind(&from_date)
-    .bind(&to_date)
-    .fetch_all(&mut *tx)
-    .await?;
-
     let top_menus: Vec<MenuSalesSummary> = all_menu_sales
         .iter()
         .take(10)
@@ -1005,6 +1222,10 @@ pub async fn get_performance_analytics(
             total_revenue: m.total_revenue,
             paid_revenue: m.paid_revenue,
             unpaid_revenue: m.unpaid_revenue,
+            paid_quantity: m.paid_quantity,
+            paid_cost: m.paid_cost,
+            paid_profit: m.paid_profit,
+            has_unset_cost: m.has_unset_cost,
         })
         .collect();
 
@@ -1019,6 +1240,10 @@ pub async fn get_performance_analytics(
             total_revenue: m.total_revenue,
             paid_revenue: m.paid_revenue,
             unpaid_revenue: m.unpaid_revenue,
+            paid_quantity: m.paid_quantity,
+            paid_cost: m.paid_cost,
+            paid_profit: m.paid_profit,
+            has_unset_cost: m.has_unset_cost,
         })
         .collect();
     bottom_menus.sort_by(|a, b| a.quantity_sold.cmp(&b.quantity_sold));
@@ -1187,6 +1412,10 @@ pub async fn get_performance_analytics(
             discounted_orders,
             promo_discount_total,
             voucher_discount_total,
+            total_cost,
+            sales_profit,
+            unset_cost_qty,
+            unset_cost_menu_count,
             total_expenses,
             net_profit: total_revenue - total_expenses,
             total_orders,

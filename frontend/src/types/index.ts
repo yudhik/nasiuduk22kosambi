@@ -414,6 +414,10 @@ export interface RevenueSummary {
   total_portions_sold: number;
   total_discounts: number;
   discounted_orders: number;
+  total_cost: number;
+  sales_profit: number;
+  unset_cost_qty: number;
+  unset_cost_menu_count: number;
   total_expenses: number;
   net_profit: number;
 }
@@ -435,6 +439,10 @@ export interface MenuSalesSummary {
   total_revenue: number;
   paid_revenue: number;
   unpaid_revenue: number;
+  paid_quantity: number;
+  paid_cost: number;
+  paid_profit: number;
+  has_unset_cost: boolean;
 }
 
 export interface StockReconciliationRow {
@@ -494,6 +502,10 @@ export interface PerformanceAnalyticsResponse {
     discounted_orders: number;
     promo_discount_total: number;
     voucher_discount_total: number;
+    total_cost: number;
+    sales_profit: number;
+    unset_cost_qty: number;
+    unset_cost_menu_count: number;
     total_expenses: number;
     net_profit: number;
     total_orders: number;
@@ -508,6 +520,8 @@ export interface PerformanceAnalyticsResponse {
     business_date: string;
     store_status: string;
     revenue: number;
+    total_cost: number;
+    sales_profit: number;
     expenses: number;
     net_profit: number;
     order_count: number;
@@ -625,4 +639,37 @@ export interface AuthEventLog {
   detail: string;
   ip_address: string;
   created_at: string;
+}
+
+export interface SingleMenuCostItem {
+  menu_item_id: number;
+  name: string;
+  category: string;
+  price: number;
+  is_active: number;
+  cost_price: number | null;
+  unit_profit: number | null;
+}
+
+export interface ComboMenuCostItem {
+  menu_item_id: number;
+  name: string;
+  category: string;
+  price: number;
+  is_active: number;
+  computed_cost_price: number | null;
+  computed_profit: number | null;
+  missing_components: string[];
+}
+
+export interface MenuCostSummaryCounts {
+  total_single_active: number;
+  configured_single_active: number;
+  unset_single_active: number;
+}
+
+export interface MenuCostsResponse {
+  single_menus: SingleMenuCostItem[];
+  combo_menus: ComboMenuCostItem[];
+  summary: MenuCostSummaryCounts;
 }

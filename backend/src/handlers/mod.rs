@@ -2,6 +2,7 @@ pub mod admin;
 pub mod auth;
 pub mod channels;
 pub mod expenses;
+pub mod finance;
 pub mod menu;
 pub mod orders;
 pub mod promotions;

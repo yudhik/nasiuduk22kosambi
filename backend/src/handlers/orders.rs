@@ -284,10 +284,14 @@ pub async fn create_order(
     .await?;
 
     let order_id = order_res.last_insert_rowid();
+    let effective_costs = crate::handlers::finance::resolve_effective_menu_costs_conn(&mut *tx).await?;
 
     for item in &req.items {
         let menu = &menu_map[&item.menu_item_id];
         let subtotal = menu.price * item.quantity;
+        let unit_cost_snapshot = effective_costs
+            .get(&menu.id)
+            .and_then(|c| c.cost_price);
         let item_note: String = item
             .item_note
             .as_deref()
@@ -300,15 +304,16 @@ pub async fn create_order(
         sqlx::query(
             r#"
             INSERT INTO order_items (
-                order_id, menu_item_id, menu_name_snapshot, unit_price_snapshot, quantity, subtotal, item_note
+                order_id, menu_item_id, menu_name_snapshot, unit_price_snapshot, unit_cost_snapshot, quantity, subtotal, item_note
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(order_id)
         .bind(menu.id)
         .bind(&menu.name)
         .bind(menu.price)
+        .bind(unit_cost_snapshot)
         .bind(item.quantity)
         .bind(subtotal)
         .bind(&item_note)
@@ -456,7 +461,7 @@ pub async fn list_orders(
                 .await?;
                 let i = sqlx::query_as(
                     r#"
-                    SELECT oi.*
+                    SELECT oi.id, oi.order_id, oi.menu_item_id, oi.menu_name_snapshot, oi.unit_price_snapshot, oi.quantity, oi.subtotal, oi.item_note
                     FROM order_items oi
                     INNER JOIN orders o ON o.id = oi.order_id
                     WHERE o.business_date = ? AND o.status = ? AND o.channel_id = ?
@@ -480,7 +485,7 @@ pub async fn list_orders(
                 .await?;
                 let i = sqlx::query_as(
                     r#"
-                    SELECT oi.*
+                    SELECT oi.id, oi.order_id, oi.menu_item_id, oi.menu_name_snapshot, oi.unit_price_snapshot, oi.quantity, oi.subtotal, oi.item_note
                     FROM order_items oi
                     INNER JOIN orders o ON o.id = oi.order_id
                     WHERE o.business_date = ? AND o.status = ?
@@ -503,7 +508,7 @@ pub async fn list_orders(
                 .await?;
                 let i = sqlx::query_as(
                     r#"
-                    SELECT oi.*
+                    SELECT oi.id, oi.order_id, oi.menu_item_id, oi.menu_name_snapshot, oi.unit_price_snapshot, oi.quantity, oi.subtotal, oi.item_note
                     FROM order_items oi
                     INNER JOIN orders o ON o.id = oi.order_id
                     WHERE o.business_date = ? AND o.channel_id = ?
@@ -525,7 +530,7 @@ pub async fn list_orders(
                 .await?;
                 let i = sqlx::query_as(
                     r#"
-                    SELECT oi.*
+                    SELECT oi.id, oi.order_id, oi.menu_item_id, oi.menu_name_snapshot, oi.unit_price_snapshot, oi.quantity, oi.subtotal, oi.item_note
                     FROM order_items oi
                     INNER JOIN orders o ON o.id = oi.order_id
                     WHERE o.business_date = ?
@@ -764,11 +769,22 @@ pub async fn update_order(
         ));
     }
 
-    let old_items: Vec<OrderItemDetail> =
-        sqlx::query_as("SELECT * FROM order_items WHERE order_id = ? ORDER BY id ASC")
-            .bind(order.id)
-            .fetch_all(&mut *tx)
-            .await?;
+    #[derive(Debug, sqlx::FromRow)]
+    struct OrderItemWithCostRow {
+        menu_item_id: i64,
+        menu_name_snapshot: String,
+        unit_price_snapshot: i64,
+        unit_cost_snapshot: Option<i64>,
+        quantity: i64,
+        item_note: String,
+    }
+
+    let old_items: Vec<OrderItemWithCostRow> = sqlx::query_as(
+        "SELECT menu_item_id, menu_name_snapshot, unit_price_snapshot, unit_cost_snapshot, quantity, item_note FROM order_items WHERE order_id = ? ORDER BY id ASC",
+    )
+    .bind(order.id)
+    .fetch_all(&mut *tx)
+    .await?;
 
     // Check no-op edit (identical metadata and items)
     let is_noop = order.customer_label == customer_label
@@ -787,12 +803,18 @@ pub async fn update_order(
     }
 
     let mut old_menu_totals: HashMap<i64, i64> = HashMap::new();
-    let mut existing_snapshots: HashMap<i64, (String, i64)> = HashMap::new();
+    let mut existing_snapshots: HashMap<i64, (String, i64, Option<i64>)> = HashMap::new();
     for item in &old_items {
         *old_menu_totals.entry(item.menu_item_id).or_insert(0) += item.quantity;
         existing_snapshots
             .entry(item.menu_item_id)
-            .or_insert_with(|| (item.menu_name_snapshot.clone(), item.unit_price_snapshot));
+            .or_insert_with(|| {
+                (
+                    item.menu_name_snapshot.clone(),
+                    item.unit_price_snapshot,
+                    item.unit_cost_snapshot,
+                )
+            });
     }
 
     let old_deductions_rows: Vec<OrderStockDeductionRow> = sqlx::query_as(
@@ -1050,17 +1072,20 @@ pub async fn update_order(
         }
     }
 
-    // Replace order_items, preserving original price snapshot for existing menu_item_ids
+    // Replace order_items, preserving original price & cost snapshot for existing menu_item_ids
+    let effective_costs = crate::handlers::finance::resolve_effective_menu_costs_conn(&mut *tx).await?;
     let mut new_subtotal: i64 = 0;
-    let mut new_item_rows: Vec<(i64, String, i64, i64, i64, String)> =
+    let mut new_item_rows: Vec<(i64, String, i64, Option<i64>, i64, i64, String)> =
         Vec::with_capacity(normalized_items.len());
     for (menu_id, qty, item_note) in &normalized_items {
-        let (name_snap, price_snap) = if let Some((n, p)) = existing_snapshots.get(menu_id) {
-            (n.clone(), *p)
-        } else {
-            let m = &menu_map[menu_id];
-            (m.name.clone(), m.price)
-        };
+        let resolved_cost = effective_costs.get(menu_id).and_then(|c| c.cost_price);
+        let (name_snap, price_snap, cost_snap) =
+            if let Some((n, p, c)) = existing_snapshots.get(menu_id) {
+                (n.clone(), *p, c.or(resolved_cost))
+            } else {
+                let m = &menu_map[menu_id];
+                (m.name.clone(), m.price, resolved_cost)
+            };
         let line_subtotal = price_snap
             .checked_mul(*qty)
             .ok_or_else(|| AppError::Validation("Total harga melebihi batas".into()))?;
@@ -1071,6 +1096,7 @@ pub async fn update_order(
             *menu_id,
             name_snap,
             price_snap,
+            cost_snap,
             *qty,
             line_subtotal,
             item_note.clone(),
@@ -1081,19 +1107,21 @@ pub async fn update_order(
         .bind(order.id)
         .execute(&mut *tx)
         .await?;
-    for (menu_id, name_snap, price_snap, qty, line_subtotal, item_note) in &new_item_rows {
+    for (menu_id, name_snap, price_snap, cost_snap, qty, line_subtotal, item_note) in &new_item_rows
+    {
         sqlx::query(
             r#"
             INSERT INTO order_items (
-                order_id, menu_item_id, menu_name_snapshot, unit_price_snapshot, quantity, subtotal, item_note
+                order_id, menu_item_id, menu_name_snapshot, unit_price_snapshot, unit_cost_snapshot, quantity, subtotal, item_note
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(order.id)
         .bind(menu_id)
         .bind(name_snap)
         .bind(price_snap)
+        .bind(cost_snap)
         .bind(qty)
         .bind(line_subtotal)
         .bind(item_note)
@@ -1114,7 +1142,7 @@ pub async fn update_order(
         }
         let name = existing_snapshots
             .get(&mid)
-            .map(|(n, _)| n.as_str())
+            .map(|(n, _, _)| n.as_str())
             .or_else(|| menu_map.get(&mid).map(|m| m.name.as_str()))
             .unwrap_or("Menu");
         if old_q == 0 {

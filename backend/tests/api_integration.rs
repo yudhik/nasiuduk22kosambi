@@ -9,9 +9,9 @@ use nota_digital_backend::{
     db::init_pool,
     models::{
         AdminUserSummary, AuthUserResponse, DailyExpense, DailyReportResponse,
-        ImportMenuCsvResponse, MenuItem, OrderDetail, PaymentSettings,
+        ImportMenuCsvResponse, MenuCostsResponse, MenuItem, OrderDetail, PaymentSettings,
         PerformanceAnalyticsResponse, PromotionResponse, ReceiptSettings, ResetStoreDayResponse,
-        SalesChannel, StockItem, StoreStatusResponse, UserSessionLog,
+        SalesChannel, SingleMenuCostItem, StockItem, StoreStatusResponse, UserSessionLog,
     },
     AppState,
 };
@@ -4127,4 +4127,456 @@ async fn discount_analytics_and_min_payment_rules_flow() {
     assert_eq!(ana.summary.voucher_discount_total, 4000);
     assert_eq!(ana.promo_summary.len(), 1);
     assert_eq!(ana.voucher_summary.len(), 1);
+}
+
+#[tokio::test]
+async fn menu_cost_and_profit_analytics_flow() {
+    let (app, pool, admin_cookie) = setup_app().await;
+
+    // Create owner, cashier, and waiter users
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        Some(&admin_cookie),
+        Some(json!({
+            "username": "owner_cost",
+            "full_name": "Owner Cost",
+            "password": "Password123!",
+            "role": "owner"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        Some(&admin_cookie),
+        Some(json!({
+            "username": "cashier_cost",
+            "full_name": "Kasir Cost",
+            "password": "Password123!",
+            "role": "cashier"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        Some(&admin_cookie),
+        Some(json!({
+            "username": "waiter_cost",
+            "full_name": "Pelayan Cost",
+            "password": "Password123!",
+            "role": "waiter"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let owner_cookie = login_request(&app, "owner_cost", "Password123!").await.2.unwrap();
+    let cashier_cookie = login_request(&app, "cashier_cost", "Password123!").await.2.unwrap();
+    let waiter_cookie = login_request(&app, "waiter_cost", "Password123!").await.2.unwrap();
+
+    // 1. Create two single menus (each with its own stock) and one combo menu
+    let (st, nasi_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/menus",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Nasi Uduk Satuan",
+            "category": "Makanan",
+            "price": 10000,
+            "create_self_stock_qty": 1,
+            "stock_requirements": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let nasi_id = nasi_val["id"].as_i64().unwrap();
+    let nasi_stock_id = nasi_val["stock_requirements"][0]["stock_item_id"]
+        .as_i64()
+        .unwrap();
+
+    let (st, ayam_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/menus",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Ayam Goreng Satuan",
+            "category": "Lauk",
+            "price": 15000,
+            "create_self_stock_qty": 1,
+            "stock_requirements": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let ayam_id = ayam_val["id"].as_i64().unwrap();
+    let ayam_stock_id = ayam_val["stock_requirements"][0]["stock_item_id"]
+        .as_i64()
+        .unwrap();
+
+    let (st, paket_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/menus",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Paket Komplit",
+            "category": "Paket",
+            "price": 23000,
+            "stock_requirements": [
+                { "stock_item_id": nasi_stock_id, "qty_per_unit": 1 },
+                { "stock_item_id": ayam_stock_id, "qty_per_unit": 1 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let paket_id = paket_val["id"].as_i64().unwrap();
+
+    // Verify GET /api/menus does NOT leak cost_price even to waiter/cashier
+    let (st, menus_waiter, _) =
+        send_json_with_cookie(&app, Method::GET, "/api/menus", Some(&waiter_cookie), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let menus_raw = serde_json::to_string(&menus_waiter).unwrap();
+    assert!(!menus_raw.contains("cost_price"));
+    assert!(!menus_raw.contains("unit_cost_snapshot"));
+
+    // 2. RBAC: Waiter and Cashier cannot access /api/finance/menu-costs
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/finance/menu-costs",
+        Some(&waiter_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/finance/menu-costs/{nasi_id}"),
+        Some(&cashier_cookie),
+        Some(json!({ "cost_price": 4000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 3. Open store and place a legacy-style order BEFORE modal is configured (NULL snapshot)
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/store/open",
+        Some(&admin_cookie),
+        Some(json!({
+            "stocks": [
+                { "stock_item_id": nasi_stock_id, "initial_stock": 50 },
+                { "stock_item_id": ayam_stock_id, "initial_stock": 50 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, channels_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/channels",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let regular_cid = channels_val
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Regular")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let (st, order_before_cost, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/orders",
+        Some(&waiter_cookie),
+        Some(json!({
+            "channel_id": regular_cid,
+            "customer_label": "Meja 1",
+            "items": [{ "menu_item_id": nasi_id, "quantity": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let order1_id = order_before_cost["id"].as_i64().unwrap();
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{order1_id}/pay"),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "CASH", "cash_received": 10000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Verify GET /api/orders never exposes unit_cost_snapshot
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let (st, orders_cashier, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        &format!("/api/orders?date={today}"),
+        Some(&cashier_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!serde_json::to_string(&orders_cashier)
+        .unwrap()
+        .contains("unit_cost_snapshot"));
+
+    // While nasi_id has no cost set, report shows unset_cost_qty = 1 and total_cost = 0
+    let (st, rep_unset_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        &format!("/api/reports/daily?date={today}"),
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rep_unset: DailyReportResponse = serde_json::from_value(rep_unset_val).unwrap();
+    assert_eq!(rep_unset.revenue.total_cost, 0);
+    assert_eq!(rep_unset.revenue.sales_profit, 10000);
+    assert_eq!(rep_unset.revenue.unset_cost_qty, 1);
+    assert_eq!(rep_unset.revenue.unset_cost_menu_count, 1);
+    assert!(rep_unset.sales_by_menu[0].has_unset_cost);
+
+    // 4. Owner sets modal on Nasi Uduk = 4000, leaves Ayam unset -> Combo must still be None
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/finance/menu-costs/{paket_id}"),
+        Some(&owner_cookie),
+        Some(json!({ "cost_price": 10000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, updated_nasi_val, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/finance/menu-costs/{nasi_id}"),
+        Some(&owner_cookie),
+        Some(json!({ "cost_price": 4000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let updated_nasi: SingleMenuCostItem = serde_json::from_value(updated_nasi_val).unwrap();
+    assert_eq!(updated_nasi.cost_price, Some(4000));
+    assert_eq!(updated_nasi.unit_profit, Some(6000));
+
+    let (st, costs_partial_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/finance/menu-costs",
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let costs_partial: MenuCostsResponse = serde_json::from_value(costs_partial_val).unwrap();
+    assert_eq!(costs_partial.single_menus.len(), 2);
+    assert_eq!(costs_partial.combo_menus.len(), 1);
+    assert_eq!(costs_partial.combo_menus[0].computed_cost_price, None);
+    assert_eq!(costs_partial.combo_menus[0].missing_components.len(), 1);
+
+    // Set Ayam modal = 9000 -> Combo auto-calculates to 13000 (profit = 10000)
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/finance/menu-costs/{ayam_id}"),
+        Some(&owner_cookie),
+        Some(json!({ "cost_price": 9000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, costs_full_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/finance/menu-costs",
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let costs_full: MenuCostsResponse = serde_json::from_value(costs_full_val).unwrap();
+    assert_eq!(costs_full.combo_menus[0].computed_cost_price, Some(13000));
+    assert_eq!(costs_full.combo_menus[0].computed_profit, Some(10000));
+    assert_eq!(costs_full.summary.configured_single_active, 2);
+    assert_eq!(costs_full.summary.unset_single_active, 0);
+
+    // 5. Place a new order with Paket Komplit + discount promo, pay it, then change Nasi modal to 5000
+    let (st, promo_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/promotions",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Diskon Hemat 3rb",
+            "discount_type": "FIXED",
+            "discount_value": 3000,
+            "min_order_amount": 0,
+            "quota_limit": 5,
+            "regular_only": true,
+            "is_active": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let promo_id = promo_val["id"].as_i64().unwrap();
+
+    let (st, order2_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/orders",
+        Some(&waiter_cookie),
+        Some(json!({
+            "channel_id": regular_cid,
+            "customer_label": "Meja 2",
+            "items": [{ "menu_item_id": paket_id, "quantity": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let order2_id = order2_val["id"].as_i64().unwrap();
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{order2_id}/promo"),
+        Some(&cashier_cookie),
+        Some(json!({ "promo_id": promo_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{order2_id}/pay"),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "QRIS" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Add an expense of 5000 to verify separation between sales_profit and net_profit
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/expenses",
+        Some(&owner_cookie),
+        Some(json!({
+            "business_date": today,
+            "title": "Gas LPG",
+            "category": "Operasional",
+            "amount": 5000
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Change Nasi modal from 4000 -> 5000:
+    // - order1 (created with NULL snapshot) falls back to current modal 5000
+    // - order2 (created after modal set, snapshot = 13000) keeps snapshot 13000
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/finance/menu-costs/{nasi_id}"),
+        Some(&owner_cookie),
+        Some(json!({ "cost_price": 5000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Verify Daily Report:
+    // paid_total = 10000 + (23000 - 3000) = 30000
+    // total_cost = 5000 (order1 fallback) + 13000 (order2 snapshot) = 18000
+    // sales_profit = 30000 - 18000 = 12000
+    // net_profit (Arus Kas Bersih) = 30000 - 5000 = 25000
+    let (st, rep_final_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        &format!("/api/reports/daily?date={today}"),
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rep_final: DailyReportResponse = serde_json::from_value(rep_final_val).unwrap();
+    assert_eq!(rep_final.revenue.paid_total, 30000);
+    assert_eq!(rep_final.revenue.total_discounts, 3000);
+    assert_eq!(rep_final.revenue.total_cost, 18000);
+    assert_eq!(rep_final.revenue.sales_profit, 12000);
+    assert_eq!(rep_final.revenue.net_profit, 25000);
+    assert_eq!(rep_final.revenue.unset_cost_qty, 0);
+
+    // Verify Performance Analytics matches
+    let (st, ana_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/analytics/performance?preset=today",
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ana: PerformanceAnalyticsResponse = serde_json::from_value(ana_val).unwrap();
+    assert_eq!(ana.summary.total_revenue, 30000);
+    assert_eq!(ana.summary.total_cost, 18000);
+    assert_eq!(ana.summary.sales_profit, 12000);
+    assert_eq!(ana.summary.net_profit, 25000);
+
+    // Verify CSV export includes Total Modal Menu, Untung Penjualan, Arus Kas Bersih, and PENJUALAN PER MENU
+    let csv_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/reports/daily/export.csv?date={today}"))
+        .header(header::COOKIE, &owner_cookie)
+        .body(Body::empty())
+        .unwrap();
+    let csv_res = app.clone().oneshot(csv_req).await.unwrap();
+    assert_eq!(csv_res.status(), StatusCode::OK);
+    let csv_bytes = csv_res.into_body().collect().await.unwrap().to_bytes();
+    let csv_text = String::from_utf8(csv_bytes.to_vec()).unwrap();
+    assert!(csv_text.contains("Total Modal Menu,,18000"));
+    assert!(csv_text.contains("Untung Penjualan,,12000"));
+    assert!(csv_text.contains("Arus Kas Bersih,,25000"));
+    assert!(csv_text.contains("PENJUALAN PER MENU"));
+
+    // Verify direct DB snapshot column values
+    let (snap1,): (Option<i64>,) =
+        sqlx::query_as("SELECT unit_cost_snapshot FROM order_items WHERE order_id = ?")
+            .bind(order1_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(snap1, None);
+    let (snap2,): (Option<i64>,) =
+        sqlx::query_as("SELECT unit_cost_snapshot FROM order_items WHERE order_id = ?")
+            .bind(order2_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(snap2, Some(13000));
 }
