@@ -4083,10 +4083,36 @@ async fn discount_analytics_and_min_payment_rules_flow() {
     assert_eq!(rep.voucher_summary[0].campaign_name, "Voucher 4rb");
     assert_eq!(rep.voucher_summary[0].total_discount, 4000);
 
-    let (st, ana_val, _) = send_json_with_cookie(
+    let (st_all, _, _) = send_json_with_cookie(
         &app,
         Method::GET,
         "/api/analytics/performance?preset=all",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_all, StatusCode::BAD_REQUEST);
+
+    let (st_too_long, too_long_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/analytics/performance?preset=custom&from=2026-01-01&to=2026-05-01",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_too_long, StatusCode::BAD_REQUEST);
+    assert!(
+        too_long_val["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("3 bulan")
+    );
+
+    let (st, ana_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/analytics/performance?preset=month",
         Some(&admin_cookie),
         None,
     )

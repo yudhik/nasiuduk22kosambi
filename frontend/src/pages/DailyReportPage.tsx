@@ -1298,17 +1298,15 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
       {/* ==================== TAB 2: PERFORMANCE ANALYTICS ==================== */}
       {tab === 'analytics' && (
         <div className="space-y-4">
-          {/* Date Range Filter Bar (Hari Ini, 7 Hari, 30 Hari, Bulan Ini, Custom) */}
+          {/* Date Range Filter Bar (Hari Ini, Mingguan, Bulan Ini, Pilih Rentang) */}
           <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-brand-amber-soft bg-white p-3.5 shadow-sm">
             <div className="flex flex-wrap gap-1.5">
               {(
                 [
                   { key: 'today', label: 'Hari Ini' },
-                  { key: '7d', label: '7 Hari' },
-                  { key: '30d', label: '30 Hari' },
+                  { key: '7d', label: 'Mingguan' },
                   { key: 'month', label: 'Bulan Ini' },
-                  { key: 'all', label: 'Semua Waktu' },
-                  { key: 'custom', label: 'Custom' },
+                  { key: 'custom', label: 'Pilih Rentang' },
                 ] as Array<{ key: AnalyticsPreset; label: string }>
               ).map((p) => (
                 <button
@@ -1341,6 +1339,7 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                   onChange={(e) => setCustomTo(e.target.value)}
                   className="h-9 rounded-xl border border-brand-amber-soft px-2.5 text-xs font-bold text-brand-brown"
                 />
+                <span className="text-[11px] font-medium text-brand-brown/65">Maks. 3 bulan</span>
               </div>
             )}
           </div>

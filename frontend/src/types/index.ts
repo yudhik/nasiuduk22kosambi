@@ -482,7 +482,7 @@ export interface StockMovement {
   created_at: string;
 }
 
-export type AnalyticsPreset = 'today' | '7d' | '30d' | 'month' | 'all' | 'custom';
+export type AnalyticsPreset = 'today' | '7d' | 'month' | 'custom';
 
 export interface PerformanceAnalyticsResponse {
   from_date: string;

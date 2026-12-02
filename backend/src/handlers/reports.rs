@@ -741,9 +741,9 @@ fn resolve_date_range(query: &AnalyticsQuery) -> AppResult<(String, String)> {
                     "Tanggal awal tidak boleh lebih besar dari tanggal akhir".into(),
                 ));
             }
-            if (to_d - from_d).num_days() > 366 {
+            if (to_d - from_d).num_days() > 92 {
                 return Err(AppError::Validation(
-                    "Rentang tanggal analitik maksimal 366 hari".into(),
+                    "Rentang tanggal maksimal 3 bulan (92 hari)".into(),
                 ));
             }
             Ok((
@@ -751,12 +751,8 @@ fn resolve_date_range(query: &AnalyticsQuery) -> AppResult<(String, String)> {
                 to_d.format("%Y-%m-%d").to_string(),
             ))
         }
-        "all" => {
-            let s = today.format("%Y-%m-%d").to_string();
-            Ok((s.clone(), s))
-        }
         _ => Err(AppError::Validation(
-            "Preset tidak valid. Gunakan: today, 7d, 30d, month, all, atau custom".into(),
+            "Preset tidak valid. Gunakan: today, 7d, 30d, month, atau custom".into(),
         )),
     }
 }
@@ -767,36 +763,9 @@ pub async fn get_performance_analytics(
     Query(query): Query<AnalyticsQuery>,
 ) -> AppResult<Json<PerformanceAnalyticsResponse>> {
     auth.require_roles(&[Role::Owner, Role::Admin])?;
-    let (mut from_date, mut to_date) = resolve_date_range(&query)?;
-    let is_all = query
-        .preset
-        .as_deref()
-        .map(str::trim)
-        .map(|s| s.eq_ignore_ascii_case("all"))
-        .unwrap_or(false);
+    let (from_date, to_date) = resolve_date_range(&query)?;
 
     let mut tx = state.pool.begin().await?;
-
-    if is_all {
-        let (min_d, max_d): (Option<String>, Option<String>) = sqlx::query_as(
-            r#"
-            SELECT MIN(d), MAX(d) FROM (
-                SELECT business_date AS d FROM orders
-                UNION ALL
-                SELECT business_date AS d FROM store_days
-                UNION ALL
-                SELECT business_date AS d FROM daily_expenses
-            )
-            "#,
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        let today_str = Local::now().date_naive().format("%Y-%m-%d").to_string();
-        from_date = min_d.unwrap_or_else(|| today_str.clone());
-        to_date = max_d
-            .map(|m| if m > today_str { m } else { today_str.clone() })
-            .unwrap_or(today_str);
-    }
 
     let store_days: Vec<StoreDayRow> = sqlx::query_as(
         "SELECT * FROM store_days WHERE business_date BETWEEN ? AND ? ORDER BY business_date ASC",

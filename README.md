@@ -79,7 +79,7 @@ Aplikasi web POS & kontrol stok harian untuk **Nasi Uduk 22 Kosambi - Mpok Indri
 
 ### 8. Laporan Harian & Analitik Performa
 - **Laporan Harian**: Navigasi stepper tanggal (`<` / `>` / Hari Ini), rekap omzet lunas, belum bayar, void, pengeluaran, **Laba Bersih**, **Rekap Promo & Voucher** (terpisah dengan drill-down nota berdiskon), rekonsiliasi stok (awal/restock/terjual/selisih opname fisik), drill-down riwayat mutasi stok, serta **Export CSV** (mencakup ringkasan **Total Diskon** dan kolom **Diskon (Rp)** per nota).
-- **Analitik Performa**: Filter rentang waktu (`Hari Ini`, `7 Hari`, `30 Hari`, `Bulan Ini`, `Semua Waktu`, `Custom`), kartu KPI **Total Diskon Diberikan** (Rp, jumlah nota lunas, % dari omzet sebelum diskon) beserta rincian terpisah **Promo Instan** vs **Voucher**, proporsi saluran penjualan, grafik tren ganda (Pendapatan vs Pengeluaran), menu terlaris & terendah, variansi stok, jam sibuk, hari tersibuk, serta **interval pembuatan nota per user**.
+- **Analitik Performa**: Filter rentang waktu (`Hari Ini`, `Mingguan`, `Bulan Ini`, `Pilih Rentang` maks. 3 bulan), kartu KPI **Total Diskon Diberikan** (Rp, jumlah nota lunas, % dari omzet sebelum diskon) beserta rincian terpisah **Promo Instan** vs **Voucher**, proporsi saluran penjualan, grafik tren ganda (Pendapatan vs Pengeluaran), menu terlaris & terendah, variansi stok, jam sibuk, hari tersibuk, serta **interval pembuatan nota per user**.
 
 ---
 
