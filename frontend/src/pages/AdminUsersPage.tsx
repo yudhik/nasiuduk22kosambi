@@ -13,14 +13,17 @@ import {
   Receipt,
   RefreshCw,
   Save,
+  Search,
   Shield,
   ShieldAlert,
   Unlock,
   Users,
+  X,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { AdminEmailReportSection } from '../components/AdminEmailReportSection';
 import { BottomSheet } from '../components/BottomSheet';
+import { PaginationBar } from '../components/PaginationBar';
 import {
   STORE_NAME,
   type AdminUser,
@@ -74,7 +77,22 @@ export function AdminUsersPage({
   const [section, setSection] = useState<AdminSection>('users');
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [sessions, setSessions] = useState<UserSessionLog[]>([]);
+  const [sessionsTotal, setSessionsTotal] = useState(0);
+  const [sessionsTotalPages, setSessionsTotalPages] = useState(1);
+  const [sessionsPage, setSessionsPage] = useState(1);
+  const [sessionsStatus, setSessionsStatus] = useState('');
+  const [sessionsQuery, setSessionsQuery] = useState('');
+  const [loadingSessions, setLoadingSessions] = useState(false);
+
   const [events, setEvents] = useState<AuthEventLog[]>([]);
+  const [eventsTotal, setEventsTotal] = useState(0);
+  const [eventsTotalPages, setEventsTotalPages] = useState(1);
+  const [eventsPage, setEventsPage] = useState(1);
+  const [eventsType, setEventsType] = useState('');
+  const [eventsQuery, setEventsQuery] = useState('');
+  const [loadingEvents, setLoadingEvents] = useState(false);
+
+  const [activeSessionCount, setActiveSessionCount] = useState(0);
   const [retentionPolicy, setRetentionPolicy] = useState<AuthRetentionPolicy | null>(null);
   const [filterUserId, setFilterUserId] = useState<string>('');
   const [loading, setLoading] = useState(true);
@@ -147,19 +165,16 @@ export function AdminUsersPage({
     try {
       setLoading(true);
       setError(null);
-      const uid = filterUserId ? Number(filterUserId) : undefined;
-      const [uList, sList, eList, retPolicy, rCfg, pCfg, hInfo] = await Promise.all([
+      const [uList, activeSessRes, retPolicy, rCfg, pCfg, hInfo] = await Promise.all([
         api.adminListUsers(),
-        api.adminListSessions(uid, 150),
-        api.adminListAuthEvents(uid, 150),
+        api.adminListSessions({ status: 'ACTIVE', page: 1, limit: 1 }).catch(() => null),
         api.adminGetAuthRetention().catch(() => null),
         api.getReceiptSettings(),
         api.getPaymentSettings(),
         api.health().catch(() => null),
       ]);
       setUsers(uList);
-      setSessions(sList);
-      setEvents(eList);
+      setActiveSessionCount(activeSessRes?.total ?? 0);
       setRetentionPolicy(retPolicy);
       if (hInfo?.version) {
         const sha = hInfo.git_sha && hInfo.git_sha !== 'unknown' ? ` (${hInfo.git_sha})` : '';
@@ -186,19 +201,84 @@ export function AdminUsersPage({
     } finally {
       setLoading(false);
     }
-  }, [filterUserId, onReceiptSettingsUpdated]);
+  }, [onReceiptSettingsUpdated]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
 
+  useEffect(() => {
+    if (section !== 'sessions') return;
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        setLoadingSessions(true);
+        const res = await api.adminListSessions(
+          {
+            userId: filterUserId ? Number(filterUserId) : undefined,
+            status: sessionsStatus || undefined,
+            q: sessionsQuery || undefined,
+            page: sessionsPage,
+            limit: 20,
+          },
+          ctrl.signal
+        );
+        setSessions(res.items);
+        setSessionsTotal(res.total);
+        setSessionsTotalPages(res.total_pages);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        setError(err instanceof Error ? err.message : 'Gagal memuat riwayat sesi');
+      } finally {
+        if (!ctrl.signal.aborted) setLoadingSessions(false);
+      }
+    }, sessionsQuery ? 250 : 0);
+
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [section, filterUserId, sessionsStatus, sessionsQuery, sessionsPage]);
+
+  useEffect(() => {
+    if (section !== 'events') return;
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        setLoadingEvents(true);
+        const res = await api.adminListAuthEvents(
+          {
+            userId: filterUserId ? Number(filterUserId) : undefined,
+            eventType: eventsType || undefined,
+            q: eventsQuery || undefined,
+            page: eventsPage,
+            limit: 20,
+          },
+          ctrl.signal
+        );
+        setEvents(res.items);
+        setEventsTotal(res.total);
+        setEventsTotalPages(res.total_pages);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        setError(err instanceof Error ? err.message : 'Gagal memuat log keamanan');
+      } finally {
+        if (!ctrl.signal.aborted) setLoadingEvents(false);
+      }
+    }, eventsQuery ? 250 : 0);
+
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [section, filterUserId, eventsType, eventsQuery, eventsPage]);
+
   const stats = useMemo(() => {
     const total = users.length;
     const active = users.filter((u) => u.is_active).length;
     const locked = users.filter((u) => u.is_locked).length;
-    const activeSessions = sessions.filter((s) => s.status === 'ACTIVE').length;
-    return { total, active, locked, activeSessions };
-  }, [users, sessions]);
+    return { total, active, locked, activeSessions: activeSessionCount };
+  }, [users, activeSessionCount]);
 
   const handleSaveReceiptSettings = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -555,9 +635,14 @@ export function AdminUsersPage({
 
         {(section === 'sessions' || section === 'events') && (
           <select
+            aria-label="Filter pengguna"
             value={filterUserId}
-            onChange={(e) => setFilterUserId(e.target.value)}
-            className="h-9 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 focus:border-emerald-500 focus:outline-none"
+            onChange={(e) => {
+              setFilterUserId(e.target.value);
+              setSessionsPage(1);
+              setEventsPage(1);
+            }}
+            className="h-10 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
           >
             <option value="">Semua Pengguna</option>
             {users.map((u) => (
@@ -692,7 +777,50 @@ export function AdminUsersPage({
               </p>
             </div>
           )}
-          <div className="overflow-x-auto">
+          <div className="flex flex-wrap items-center gap-2 border-b border-slate-200/80 bg-slate-50/70 px-4 py-3">
+            <div className="relative min-w-[200px] flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                aria-label="Cari riwayat sesi"
+                value={sessionsQuery}
+                onChange={(e) => {
+                  setSessionsQuery(e.target.value);
+                  setSessionsPage(1);
+                }}
+                placeholder="Cari username, nama, IP, atau perangkat..."
+                className="h-10 w-full rounded-xl border border-slate-200 bg-white pl-9 pr-8 text-xs text-slate-800 placeholder:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+              />
+              {sessionsQuery && (
+                <button
+                  type="button"
+                  aria-label="Hapus pencarian sesi"
+                  onClick={() => {
+                    setSessionsQuery('');
+                    setSessionsPage(1);
+                  }}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+            <select
+              aria-label="Filter status sesi"
+              value={sessionsStatus}
+              onChange={(e) => {
+                setSessionsStatus(e.target.value);
+                setSessionsPage(1);
+              }}
+              className="h-10 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+            >
+              <option value="">Semua Status</option>
+              <option value="ACTIVE">Aktif</option>
+              <option value="LOGGED_OUT">Sudah Logout</option>
+              <option value="EXPIRED">Kedaluwarsa</option>
+            </select>
+          </div>
+          <div className={`overflow-x-auto transition-opacity duration-150 ${loadingSessions ? 'opacity-60' : ''}`}>
             <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
               <thead className="bg-slate-50 text-[11px] font-bold uppercase tracking-wide text-slate-500">
                 <tr>
@@ -707,8 +835,26 @@ export function AdminUsersPage({
               <tbody className="divide-y divide-slate-100">
                 {sessions.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="px-4 py-8 text-center text-slate-400">
-                      Belum ada riwayat sesi login.
+                    <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                      {sessionsQuery || sessionsStatus || filterUserId ? (
+                        <div className="flex flex-col items-center gap-2">
+                          <span>Tidak ada riwayat sesi yang cocok dengan filter saat ini.</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSessionsQuery('');
+                              setSessionsStatus('');
+                              setFilterUserId('');
+                              setSessionsPage(1);
+                            }}
+                            className="inline-flex h-8 items-center rounded-lg border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                          >
+                            Reset Filter
+                          </button>
+                        </div>
+                      ) : (
+                        'Belum ada riwayat sesi login.'
+                      )}
                     </td>
                   </tr>
                 ) : (
@@ -742,6 +888,14 @@ export function AdminUsersPage({
               </tbody>
             </table>
           </div>
+          <PaginationBar
+            page={sessionsPage}
+            totalPages={sessionsTotalPages}
+            total={sessionsTotal}
+            limit={20}
+            loading={loadingSessions}
+            onPageChange={setSessionsPage}
+          />
         </div>
       )}
 
@@ -761,7 +915,52 @@ export function AdminUsersPage({
               </p>
             </div>
           )}
-          <div className="overflow-x-auto">
+          <div className="flex flex-wrap items-center gap-2 border-b border-slate-200/80 bg-slate-50/70 px-4 py-3">
+            <div className="relative min-w-[200px] flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                aria-label="Cari log keamanan"
+                value={eventsQuery}
+                onChange={(e) => {
+                  setEventsQuery(e.target.value);
+                  setEventsPage(1);
+                }}
+                placeholder="Cari username, keterangan, atau IP..."
+                className="h-10 w-full rounded-xl border border-slate-200 bg-white pl-9 pr-8 text-xs text-slate-800 placeholder:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+              />
+              {eventsQuery && (
+                <button
+                  type="button"
+                  aria-label="Hapus pencarian log keamanan"
+                  onClick={() => {
+                    setEventsQuery('');
+                    setEventsPage(1);
+                  }}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+            <select
+              aria-label="Filter aktivitas keamanan"
+              value={eventsType}
+              onChange={(e) => {
+                setEventsType(e.target.value);
+                setEventsPage(1);
+              }}
+              className="h-10 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+            >
+              <option value="">Semua Aktivitas</option>
+              <option value="LOGIN_SUCCESS">Login Berhasil</option>
+              <option value="LOGOUT">Logout</option>
+              <option value="LOGIN_FAILED">Login Gagal</option>
+              <option value="ACCOUNT_LOCKED">Akun Terkunci</option>
+              <option value="ACCOUNT_UNLOCKED">Kunci Dibuka</option>
+            </select>
+          </div>
+          <div className={`overflow-x-auto transition-opacity duration-150 ${loadingEvents ? 'opacity-60' : ''}`}>
             <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
               <thead className="bg-slate-50 text-[11px] font-bold uppercase tracking-wide text-slate-500">
                 <tr>
@@ -775,8 +974,26 @@ export function AdminUsersPage({
               <tbody className="divide-y divide-slate-100">
                 {events.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="px-4 py-8 text-center text-slate-400">
-                      Belum ada log keamanan.
+                    <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
+                      {eventsQuery || eventsType || filterUserId ? (
+                        <div className="flex flex-col items-center gap-2">
+                          <span>Tidak ada log keamanan yang cocok dengan filter saat ini.</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEventsQuery('');
+                              setEventsType('');
+                              setFilterUserId('');
+                              setEventsPage(1);
+                            }}
+                            className="inline-flex h-8 items-center rounded-lg border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                          >
+                            Reset Filter
+                          </button>
+                        </div>
+                      ) : (
+                        'Belum ada log keamanan.'
+                      )}
                     </td>
                   </tr>
                 ) : (
@@ -799,6 +1016,14 @@ export function AdminUsersPage({
               </tbody>
             </table>
           </div>
+          <PaginationBar
+            page={eventsPage}
+            totalPages={eventsTotalPages}
+            total={eventsTotal}
+            limit={20}
+            loading={loadingEvents}
+            onPageChange={setEventsPage}
+          />
         </div>
       )}
 

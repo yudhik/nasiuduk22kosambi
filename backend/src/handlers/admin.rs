@@ -4,7 +4,7 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
+use sqlx::{FromRow, QueryBuilder, Sqlite};
 
 use crate::{
     auth::{
@@ -14,7 +14,8 @@ use crate::{
     db::{begin_write_tx, now_iso},
     error::{AppError, AppResult},
     models::{
-        AdminUserSummary, AuthEventLog, CreateUserRequest, PaymentSettings, ReceiptSettings,
+        build_like_pattern, normalize_pagination, AdminUserSummary, AuthEventLog,
+        CreateUserRequest, PaginatedResponse, PaymentSettings, ReceiptSettings,
         ResetPasswordRequest, UpdatePaymentSettingsRequest, UpdateReceiptSettingsRequest,
         UpdateUserRequest, UserRow, UserSessionLog,
     },
@@ -22,8 +23,20 @@ use crate::{
 };
 
 #[derive(Debug, Deserialize)]
-pub struct AuditQuery {
+pub struct AuditSessionsQuery {
     pub user_id: Option<i64>,
+    pub status: Option<String>,
+    pub q: Option<String>,
+    pub page: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AuditEventsQuery {
+    pub user_id: Option<i64>,
+    pub event_type: Option<String>,
+    pub q: Option<String>,
+    pub page: Option<i64>,
     pub limit: Option<i64>,
 }
 
@@ -347,50 +360,94 @@ pub async fn unlock_user(
     Ok(Json(to_summary(updated)))
 }
 
+fn push_sessions_filters<'a>(
+    qb: &mut QueryBuilder<'a, Sqlite>,
+    user_id: Option<i64>,
+    status: Option<&'a str>,
+    now_ref: &'a str,
+    like: Option<&'a str>,
+) {
+    qb.push(" WHERE 1=1");
+    if let Some(uid) = user_id {
+        qb.push(" AND s.user_id = ").push_bind(uid);
+    }
+    if let Some(st) = status {
+        match st {
+            "ACTIVE" => {
+                qb.push(" AND s.logout_at IS NULL AND s.expires_at > ")
+                    .push_bind(now_ref);
+            }
+            "LOGGED_OUT" => {
+                qb.push(" AND s.logout_at IS NOT NULL");
+            }
+            "EXPIRED" => {
+                qb.push(" AND s.logout_at IS NULL AND s.expires_at <= ")
+                    .push_bind(now_ref);
+            }
+            _ => {
+                qb.push(" AND 1=0");
+            }
+        }
+    }
+    if let Some(pat) = like {
+        qb.push(" AND (LOWER(u.username) LIKE ")
+            .push_bind(pat)
+            .push(" ESCAPE '\\' OR LOWER(u.full_name) LIKE ")
+            .push_bind(pat)
+            .push(" ESCAPE '\\' OR LOWER(s.ip_address) LIKE ")
+            .push_bind(pat)
+            .push(" ESCAPE '\\' OR LOWER(s.user_agent) LIKE ")
+            .push_bind(pat)
+            .push(" ESCAPE '\\')");
+    }
+}
+
 pub async fn list_sessions(
     auth: AuthUser,
     State(state): State<AppState>,
-    Query(query): Query<AuditQuery>,
-) -> AppResult<Json<Vec<UserSessionLog>>> {
+    Query(query): Query<AuditSessionsQuery>,
+) -> AppResult<Json<PaginatedResponse<UserSessionLog>>> {
     auth.require_roles(&[Role::Admin])?;
 
-    let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let rows: Vec<RawSessionRow> = match query.user_id {
-        Some(uid) => {
-            sqlx::query_as(
-                r#"
-                SELECT
-                    s.id, s.user_id, u.username, u.full_name, u.role,
-                    s.login_at, s.logout_at, s.expires_at, s.ip_address, s.user_agent
-                FROM user_sessions s
-                INNER JOIN users u ON u.id = s.user_id
-                WHERE s.user_id = ?
-                ORDER BY s.id DESC
-                LIMIT ?
-                "#,
-            )
-            .bind(uid)
-            .bind(limit)
-            .fetch_all(&state.pool)
-            .await?
-        }
-        None => {
-            sqlx::query_as(
-                r#"
-                SELECT
-                    s.id, s.user_id, u.username, u.full_name, u.role,
-                    s.login_at, s.logout_at, s.expires_at, s.ip_address, s.user_agent
-                FROM user_sessions s
-                INNER JOIN users u ON u.id = s.user_id
-                ORDER BY s.id DESC
-                LIMIT ?
-                "#,
-            )
-            .bind(limit)
-            .fetch_all(&state.pool)
-            .await?
-        }
-    };
+    let (page, limit, offset) = normalize_pagination(query.page, query.limit);
+    let status_norm = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase);
+    let like = build_like_pattern(query.q.as_deref());
+    let now_ref = now_iso();
+
+    let mut count_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+        "SELECT COUNT(*) FROM user_sessions s INNER JOIN users u ON u.id = s.user_id",
+    );
+    push_sessions_filters(
+        &mut count_qb,
+        query.user_id,
+        status_norm.as_deref(),
+        &now_ref,
+        like.as_deref(),
+    );
+    let (total,): (i64,) = count_qb.build_query_as().fetch_one(&state.pool).await?;
+
+    let mut rows_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+        "SELECT s.id, s.user_id, u.username, u.full_name, u.role, s.login_at, s.logout_at, s.expires_at, s.ip_address, s.user_agent FROM user_sessions s INNER JOIN users u ON u.id = s.user_id",
+    );
+    push_sessions_filters(
+        &mut rows_qb,
+        query.user_id,
+        status_norm.as_deref(),
+        &now_ref,
+        like.as_deref(),
+    );
+    rows_qb
+        .push(" ORDER BY s.id DESC LIMIT ")
+        .push_bind(limit)
+        .push(" OFFSET ")
+        .push_bind(offset);
+
+    let rows: Vec<RawSessionRow> = rows_qb.build_query_as().fetch_all(&state.pool).await?;
 
     let logs = rows
         .into_iter()
@@ -418,36 +475,75 @@ pub async fn list_sessions(
         })
         .collect();
 
-    Ok(Json(logs))
+    Ok(Json(PaginatedResponse::new(logs, total, page, limit)))
+}
+
+fn push_auth_events_filters<'a>(
+    qb: &mut QueryBuilder<'a, Sqlite>,
+    user_id: Option<i64>,
+    event_type: Option<&'a str>,
+    like: Option<&'a str>,
+) {
+    qb.push(" WHERE 1=1");
+    if let Some(uid) = user_id {
+        qb.push(" AND user_id = ").push_bind(uid);
+    }
+    if let Some(et) = event_type {
+        qb.push(" AND event_type = ").push_bind(et);
+    }
+    if let Some(pat) = like {
+        qb.push(" AND (LOWER(username) LIKE ")
+            .push_bind(pat)
+            .push(" ESCAPE '\\' OR LOWER(detail) LIKE ")
+            .push_bind(pat)
+            .push(" ESCAPE '\\' OR LOWER(ip_address) LIKE ")
+            .push_bind(pat)
+            .push(" ESCAPE '\\')");
+    }
 }
 
 pub async fn list_auth_events(
     auth: AuthUser,
     State(state): State<AppState>,
-    Query(query): Query<AuditQuery>,
-) -> AppResult<Json<Vec<AuthEventLog>>> {
+    Query(query): Query<AuditEventsQuery>,
+) -> AppResult<Json<PaginatedResponse<AuthEventLog>>> {
     auth.require_roles(&[Role::Admin])?;
 
-    let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let rows: Vec<AuthEventLog> = match query.user_id {
-        Some(uid) => {
-            sqlx::query_as(
-                "SELECT * FROM auth_events WHERE user_id = ? ORDER BY id DESC LIMIT ?",
-            )
-            .bind(uid)
-            .bind(limit)
-            .fetch_all(&state.pool)
-            .await?
-        }
-        None => {
-            sqlx::query_as("SELECT * FROM auth_events ORDER BY id DESC LIMIT ?")
-                .bind(limit)
-                .fetch_all(&state.pool)
-                .await?
-        }
-    };
+    let (page, limit, offset) = normalize_pagination(query.page, query.limit);
+    let event_type_norm = query
+        .event_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase);
+    let like = build_like_pattern(query.q.as_deref());
 
-    Ok(Json(rows))
+    let mut count_qb: QueryBuilder<'_, Sqlite> =
+        QueryBuilder::new("SELECT COUNT(*) FROM auth_events");
+    push_auth_events_filters(
+        &mut count_qb,
+        query.user_id,
+        event_type_norm.as_deref(),
+        like.as_deref(),
+    );
+    let (total,): (i64,) = count_qb.build_query_as().fetch_one(&state.pool).await?;
+
+    let mut rows_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new("SELECT * FROM auth_events");
+    push_auth_events_filters(
+        &mut rows_qb,
+        query.user_id,
+        event_type_norm.as_deref(),
+        like.as_deref(),
+    );
+    rows_qb
+        .push(" ORDER BY id DESC LIMIT ")
+        .push_bind(limit)
+        .push(" OFFSET ")
+        .push_bind(offset);
+
+    let rows: Vec<AuthEventLog> = rows_qb.build_query_as().fetch_all(&state.pool).await?;
+
+    Ok(Json(PaginatedResponse::new(rows, total, page, limit)))
 }
 
 #[derive(Debug, Serialize)]

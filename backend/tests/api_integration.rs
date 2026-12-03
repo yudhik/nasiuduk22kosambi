@@ -725,7 +725,8 @@ async fn test_unified_login_rbac_paid_void_rules_and_session_timestamps() {
         None,
     )
     .await;
-    let sessions: Vec<UserSessionLog> = serde_json::from_value(sess_val).unwrap();
+    let sessions: Vec<UserSessionLog> = serde_json::from_value(sess_val["items"].clone()).unwrap();
+    assert!(sess_val["total"].as_i64().unwrap() >= 1);
     assert_eq!(sessions[0].status, "LOGGED_OUT");
 }
 
@@ -5049,7 +5050,8 @@ async fn daily_email_pdf_report_rbac_validation_and_scheduler_flow() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let logs: Vec<EmailReportLogItem> = serde_json::from_value(logs_val).unwrap();
+    let logs: Vec<EmailReportLogItem> = serde_json::from_value(logs_val["items"].clone()).unwrap();
+    assert!(logs_val["total"].as_i64().unwrap() >= 4);
     assert!(logs.len() >= 4);
 
     // 9. Exhaust MAX_SCHEDULED_ATTEMPTS (3) across midnight without duplicate 4th attempt
@@ -5292,4 +5294,143 @@ async fn auth_retention_policy_endpoint_and_pruning_flow() {
     .unwrap();
     let event_details: Vec<String> = remaining_events.into_iter().map(|r| r.0).collect();
     assert_eq!(event_details, vec!["recent_20d".to_string()]);
+}
+
+#[tokio::test]
+async fn paginated_log_endpoints_search_filter_and_escape_flow() {
+    let (app, pool, admin_cookie) = setup_app().await;
+
+    // 1. Seed users & extra sessions + auth_events (including literal '%' and '_' for LIKE escaping)
+    let (_, u_res, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        Some(&admin_cookie),
+        Some(json!({
+            "username": "kasir_pag",
+            "full_name": "Kasir Pagination",
+            "password": "Password123!",
+            "role": "cashier"
+        })),
+    )
+    .await;
+    let uid = u_res["id"].as_i64().unwrap();
+    let (st, _, k_cookie) = login_request(&app, "kasir_pag", "Password123!").await;
+    assert_eq!(st, StatusCode::OK);
+    let k_cookie = k_cookie.unwrap();
+    let _ = send_json_with_cookie(&app, Method::POST, "/api/auth/logout", Some(&k_cookie), None).await;
+    let (st, _, _) = login_request(&app, "kasir_pag", "Password123!").await;
+    assert_eq!(st, StatusCode::OK);
+    let _ = login_request(&app, "kasir_pag", "WrongPass!").await;
+
+    sqlx::query(
+        "INSERT INTO auth_events (user_id, username, event_type, detail, ip_address, created_at) VALUES (?, 'kasir_pag', 'LOGIN_FAILED', 'promo_50%_diskon', '10.0.0.1', '2026-12-04T01:00:00+07:00')",
+    )
+    .bind(uid)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Sessions pagination & status filter
+    let (st, s_p1, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/admin/sessions?page=1&limit=2",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(s_p1["page"], 1);
+    assert_eq!(s_p1["limit"], 2);
+    assert!(s_p1["total"].as_i64().unwrap() >= 3);
+    assert!(s_p1["total_pages"].as_i64().unwrap() >= 2);
+    assert_eq!(s_p1["items"].as_array().unwrap().len(), 2);
+
+    let (st, s_out, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/admin/sessions?status=LOGGED_OUT&q=kasir_pag",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(s_out["total"], 1);
+    assert_eq!(s_out["items"][0]["status"], "LOGGED_OUT");
+
+    // Auth events search with literal '%' wildcard escaping
+    let (st, ev_esc, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/admin/auth-events?event_type=LOGIN_FAILED&q=50%25_diskon",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ev_esc["total"], 1);
+    assert_eq!(ev_esc["items"][0]["detail"], "promo_50%_diskon");
+
+    // 2. Stock movements pagination & filter
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let (_, st_res, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/stocks",
+        Some(&admin_cookie),
+        Some(json!({ "name": "Ayam Goreng Pag", "unit": "potong" })),
+    )
+    .await;
+    let stock_id = st_res["id"].as_i64().unwrap();
+    for i in 1..=3 {
+        sqlx::query(
+            "INSERT INTO stock_item_movements (business_date, stock_item_id, movement_type, qty_delta, stock_after, note, created_at) VALUES (?, ?, 'RESTOCK', 10, ?, ?, ?)",
+        )
+        .bind(&today)
+        .bind(stock_id)
+        .bind(i * 10)
+        .bind(format!("Restock batch #{i}"))
+        .bind(format!("{today}T10:0{i}:00+07:00"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let (st, mv_p2, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        &format!("/api/reports/movements?date={today}&movement_type=RESTOCK&q=Ayam&page=2&limit=2"),
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mv_p2["total"], 3);
+    assert_eq!(mv_p2["total_pages"], 2);
+    assert_eq!(mv_p2["items"].as_array().unwrap().len(), 1);
+
+    // 3. Email report logs pagination & filter
+    for i in 1..=3 {
+        sqlx::query(
+            "INSERT INTO email_report_logs (business_date, trigger_type, status, subject, recipients_json, started_at) VALUES ('2026-12-04', 'MANUAL', 'SENT', ?, '[\"owner@example.com\"]', ?)",
+        )
+        .bind(format!("Laporan Harian #{i}"))
+        .bind(format!("2026-12-04T23:3{i}:00+07:00"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let (st, em_p1, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/admin/email-report-logs?status=SENT&trigger_type=MANUAL&q=owner%40example&page=1&limit=2",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(em_p1["total"], 3);
+    assert_eq!(em_p1["total_pages"], 2);
+    assert_eq!(em_p1["items"].as_array().unwrap().len(), 2);
 }

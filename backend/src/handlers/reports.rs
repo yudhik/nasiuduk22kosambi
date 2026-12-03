@@ -8,7 +8,7 @@ use axum::{
 };
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Timelike};
 use serde::Deserialize;
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{FromRow, QueryBuilder, Sqlite, SqlitePool};
 
 use crate::{
     auth::{AuthUser, Role},
@@ -18,11 +18,12 @@ use crate::{
     },
     error::{AppError, AppResult},
     models::{
-        AnalyticsSummary, ChannelPerformanceStat, ChannelSalesSummary, DailyExpense,
-        DailyPerformancePoint, DailyReportResponse, MenuSalesSummary, OrderRow, PeakHourStat,
-        PerformanceAnalyticsResponse, PromoUsageSummary, RevenueSummary, StockMovement,
-        StockReconciliationRow, StockVarianceSummary, StoreDayRow, UpdatePhysicalStockRequest,
-        UserOrderIntervalStat, VoucherUsageSummary, WeekdayStat,
+        build_like_pattern, normalize_pagination, AnalyticsSummary, ChannelPerformanceStat,
+        ChannelSalesSummary, DailyExpense, DailyPerformancePoint, DailyReportResponse,
+        MenuSalesSummary, OrderRow, PaginatedResponse, PeakHourStat, PerformanceAnalyticsResponse,
+        PromoUsageSummary, RevenueSummary, StockMovement, StockReconciliationRow,
+        StockVarianceSummary, StoreDayRow, UpdatePhysicalStockRequest, UserOrderIntervalStat,
+        VoucherUsageSummary, WeekdayStat,
     },
     AppState,
 };
@@ -30,6 +31,14 @@ use crate::{
 #[derive(Debug, Deserialize)]
 pub struct ReportQuery {
     pub date: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StockMovementsQuery {
+    pub date: Option<String>,
+    pub movement_type: Option<String>,
+    pub q: Option<String>,
+    pub page: Option<i64>,
     pub limit: Option<i64>,
 }
 
@@ -558,41 +567,70 @@ pub async fn update_physical_stock(
     Ok(Json(report))
 }
 
+fn push_stock_movements_filters<'a>(
+    qb: &mut QueryBuilder<'a, Sqlite>,
+    business_date: &'a str,
+    movement_type: Option<&'a str>,
+    like: Option<&'a str>,
+) {
+    qb.push(" WHERE sm.business_date = ").push_bind(business_date);
+    if let Some(mt) = movement_type {
+        qb.push(" AND sm.movement_type = ").push_bind(mt);
+    }
+    if let Some(pat) = like {
+        qb.push(" AND (LOWER(st.name) LIKE ")
+            .push_bind(pat)
+            .push(" ESCAPE '\\' OR LOWER(sm.note) LIKE ")
+            .push_bind(pat)
+            .push(" ESCAPE '\\')");
+    }
+}
+
 pub async fn list_stock_movements(
     auth: AuthUser,
     State(state): State<AppState>,
-    Query(query): Query<ReportQuery>,
-) -> AppResult<Json<Vec<StockMovement>>> {
+    Query(query): Query<StockMovementsQuery>,
+) -> AppResult<Json<PaginatedResponse<StockMovement>>> {
     auth.require_roles(&[Role::Owner, Role::Admin])?;
     let business_date = parse_business_date(query.date.as_deref())?;
-    let limit = query.limit.unwrap_or(250).clamp(1, 1000);
+    let (page, limit, offset) = normalize_pagination(query.page, query.limit);
+    let movement_type_norm = query
+        .movement_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase);
+    let like = build_like_pattern(query.q.as_deref());
 
-    let rows: Vec<StockMovement> = sqlx::query_as(
-        r#"
-        SELECT
-            sm.id,
-            sm.business_date,
-            sm.stock_item_id,
-            st.name AS stock_name,
-            sm.order_id,
-            sm.movement_type,
-            sm.qty_delta,
-            sm.stock_after,
-            sm.note,
-            sm.created_at
-        FROM stock_item_movements sm
-        INNER JOIN stock_items st ON st.id = sm.stock_item_id
-        WHERE sm.business_date = ?
-        ORDER BY sm.id DESC
-        LIMIT ?
-        "#,
-    )
-    .bind(&business_date)
-    .bind(limit)
-    .fetch_all(&state.pool)
-    .await?;
+    let mut count_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+        "SELECT COUNT(*) FROM stock_item_movements sm INNER JOIN stock_items st ON st.id = sm.stock_item_id",
+    );
+    push_stock_movements_filters(
+        &mut count_qb,
+        &business_date,
+        movement_type_norm.as_deref(),
+        like.as_deref(),
+    );
+    let (total,): (i64,) = count_qb.build_query_as().fetch_one(&state.pool).await?;
 
-    Ok(Json(rows))
+    let mut rows_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+        "SELECT sm.id, sm.business_date, sm.stock_item_id, st.name AS stock_name, sm.order_id, sm.movement_type, sm.qty_delta, sm.stock_after, sm.note, sm.created_at FROM stock_item_movements sm INNER JOIN stock_items st ON st.id = sm.stock_item_id",
+    );
+    push_stock_movements_filters(
+        &mut rows_qb,
+        &business_date,
+        movement_type_norm.as_deref(),
+        like.as_deref(),
+    );
+    rows_qb
+        .push(" ORDER BY sm.id DESC LIMIT ")
+        .push_bind(limit)
+        .push(" OFFSET ")
+        .push_bind(offset);
+
+    let rows: Vec<StockMovement> = rows_qb.build_query_as().fetch_all(&state.pool).await?;
+
+    Ok(Json(PaginatedResponse::new(rows, total, page, limit)))
 }
 
 /// Escapes CSV cells and neutralizes spreadsheet formula injection (including leading whitespace).

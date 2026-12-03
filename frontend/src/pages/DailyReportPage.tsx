@@ -13,10 +13,13 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
   TrendingUp,
+  X,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { BottomSheet } from '../components/BottomSheet';
+import { PaginationBar } from '../components/PaginationBar';
 import type { ToastMessage } from '../components/ToastContainer';
 import type {
   AnalyticsPreset,
@@ -135,6 +138,12 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
   const [dailyOrders, setDailyOrders] = useState<OrderDetail[]>([]);
   const [drilldown, setDrilldown] = useState<DrilldownTarget | null>(null);
   const [movements, setMovements] = useState<StockMovement[]>([]);
+  const [movementsTotal, setMovementsTotal] = useState(0);
+  const [movementsTotalPages, setMovementsTotalPages] = useState(1);
+  const [movementsPage, setMovementsPage] = useState(1);
+  const [movementType, setMovementType] = useState('');
+  const [movementQuery, setMovementQuery] = useState('');
+  const [loadingMovements, setLoadingMovements] = useState(false);
   const [showMovements, setShowMovements] = useState(false);
   const [drafts, setDrafts] = useState<Record<number, PhysicalDraft>>({});
   const [dirty, setDirty] = useState(false);
@@ -171,6 +180,7 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
     if (!nextDate || nextDate === date) return;
     if (!confirmDiscardDirty()) return;
     setDrilldown(null);
+    setMovementsPage(1);
     setDate(nextDate);
   };
 
@@ -180,14 +190,12 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
       setLoadingDaily(true);
       setError(null);
       setOpnameError(null);
-      const [rep, movs, orders] = await Promise.all([
+      const [rep, orders] = await Promise.all([
         api.getDailyReport(date),
-        api.listStockMovements(date),
         api.listOrders(date),
       ]);
       if (seq !== dailyReqSeq.current) return;
       setReport(rep);
-      setMovements(movs);
       setDailyOrders(orders);
       setDrafts(buildDraftsFromReport(rep));
       setDirty(false);
@@ -200,6 +208,38 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
       }
     }
   }, [date]);
+
+  useEffect(() => {
+    if (tab !== 'daily') return;
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        setLoadingMovements(true);
+        const res = await api.listStockMovements(
+          date,
+          {
+            movementType: movementType || undefined,
+            q: movementQuery || undefined,
+            page: movementsPage,
+            limit: 20,
+          },
+          ctrl.signal
+        );
+        setMovements(res.items);
+        setMovementsTotal(res.total);
+        setMovementsTotalPages(res.total_pages);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+      } finally {
+        if (!ctrl.signal.aborted) setLoadingMovements(false);
+      }
+    }, movementQuery ? 250 : 0);
+
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [tab, date, movementType, movementQuery, movementsPage]);
 
   const loadEmailStatus = useCallback(async () => {
     try {
@@ -1350,52 +1390,127 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
             )}
 
             {/* Stock Movements Collapsible */}
-            <div className="rounded-2xl border border-brand-amber-soft bg-white p-4 shadow-sm">
+            <div className="overflow-hidden rounded-2xl border border-brand-amber-soft bg-white shadow-sm">
               <button
                 type="button"
                 onClick={() => setShowMovements((v) => !v)}
-                className="flex w-full items-center justify-between text-left"
+                className="flex w-full items-center justify-between p-4 text-left"
               >
                 <span className="inline-flex items-center gap-2 text-sm font-extrabold text-brand-brown">
                   <History className="h-4 w-4 text-brand-orange" />
-                  Log Mutasi Stok ({movements.length})
+                  Log Mutasi Stok (<span className="tabular-nums">{movementsTotal}</span>)
                 </span>
                 <span className="text-xs font-bold text-brand-orange">
                   {showMovements ? 'Sembunyikan' : 'Tampilkan'}
                 </span>
               </button>
               {showMovements && (
-                movements.length === 0 ? (
-                  <p className="mt-3 py-4 text-center text-xs text-brand-brown/75">
-                    Belum ada mutasi stok tercatat pada tanggal ini.
-                  </p>
-                ) : (
-                  <div className="mt-3 max-h-72 overflow-y-auto divide-y divide-brand-amber-soft/40 text-xs">
-                    {movements.map((mv) => (
-                      <div key={mv.id} className="flex items-center justify-between gap-2 py-2">
-                        <div>
-                          <span className="font-bold text-brand-brown">{mv.stock_name}</span>
-                          <span className="ml-2 rounded bg-brand-cream-deep px-1.5 py-0.5 text-[10px] font-bold">
-                            {movementLabel(mv.movement_type)}
-                          </span>
-                          <p className="text-[11px] text-brand-brown/75">
-                            {formatTime(mv.created_at)} • {mv.note}
-                          </p>
-                        </div>
-                        <div className="text-right font-mono tabular-nums">
-                          <span
-                            className={`font-bold ${
-                              mv.qty_delta >= 0 ? 'text-emerald-700' : 'text-rose-700'
-                            }`}
-                          >
-                            {mv.qty_delta >= 0 ? `+${mv.qty_delta}` : mv.qty_delta}
-                          </span>
-                          <p className="text-[10px] text-brand-brown/75">Sisa: {mv.stock_after}</p>
-                        </div>
-                      </div>
-                    ))}
+                <div>
+                  <div className="flex flex-wrap items-center gap-2 border-y border-brand-amber-soft/60 bg-brand-cream/40 px-4 py-2.5">
+                    <div className="relative min-w-[180px] flex-1">
+                      <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-brand-brown/50" />
+                      <input
+                        type="text"
+                        aria-label="Cari log mutasi stok"
+                        value={movementQuery}
+                        onChange={(e) => {
+                          setMovementQuery(e.target.value);
+                          setMovementsPage(1);
+                        }}
+                        placeholder="Cari nama stok atau catatan..."
+                        className="h-10 w-full rounded-xl border border-brand-amber-soft bg-white pl-9 pr-8 text-xs text-brand-brown placeholder:text-brand-brown/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+                      />
+                      {movementQuery && (
+                        <button
+                          type="button"
+                          aria-label="Hapus pencarian mutasi stok"
+                          onClick={() => {
+                            setMovementQuery('');
+                            setMovementsPage(1);
+                          }}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1 text-brand-brown/50 hover:bg-brand-cream hover:text-brand-brown"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                    <select
+                      aria-label="Filter jenis mutasi stok"
+                      value={movementType}
+                      onChange={(e) => {
+                        setMovementType(e.target.value);
+                        setMovementsPage(1);
+                      }}
+                      className="h-10 rounded-xl border border-brand-amber-soft bg-white px-3 text-xs font-semibold text-brand-brown focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+                    >
+                      <option value="">Semua Jenis</option>
+                      <option value="OPENING">Stok Awal</option>
+                      <option value="RESTOCK">Restock</option>
+                      <option value="SALE">Penjualan</option>
+                      <option value="EDIT_ORDER">Edit Nota</option>
+                      <option value="VOID_RETURN">Void Nota</option>
+                      <option value="OPNAME">Opname</option>
+                      <option value="RESET_DAY">Reset Hari</option>
+                    </select>
                   </div>
-                )
+                  {movements.length === 0 ? (
+                    <div className="px-4 py-6 text-center text-xs text-brand-brown/75">
+                      {movementQuery || movementType ? (
+                        <div className="flex flex-col items-center gap-2">
+                          <span>Tidak ada mutasi stok yang cocok dengan filter saat ini.</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMovementQuery('');
+                              setMovementType('');
+                              setMovementsPage(1);
+                            }}
+                            className="inline-flex h-8 items-center rounded-lg border border-brand-amber-soft bg-white px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream"
+                          >
+                            Reset Filter
+                          </button>
+                        </div>
+                      ) : (
+                        'Belum ada mutasi stok tercatat pada tanggal ini.'
+                      )}
+                    </div>
+                  ) : (
+                    <div className={`divide-y divide-brand-amber-soft/40 px-4 text-xs transition-opacity duration-150 ${loadingMovements ? 'opacity-60' : ''}`}>
+                      {movements.map((mv) => (
+                        <div key={mv.id} className="flex items-center justify-between gap-2 py-2.5">
+                          <div>
+                            <span className="font-bold text-brand-brown">{mv.stock_name}</span>
+                            <span className="ml-2 rounded bg-brand-cream-deep px-1.5 py-0.5 text-[10px] font-bold">
+                              {movementLabel(mv.movement_type)}
+                            </span>
+                            <p className="text-[11px] text-brand-brown/75">
+                              {formatTime(mv.created_at)} • {mv.note}
+                            </p>
+                          </div>
+                          <div className="text-right font-mono tabular-nums">
+                            <span
+                              className={`font-bold ${
+                                mv.qty_delta >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                              }`}
+                            >
+                              {mv.qty_delta >= 0 ? `+${mv.qty_delta}` : mv.qty_delta}
+                            </span>
+                            <p className="text-[10px] text-brand-brown/75">Sisa: {mv.stock_after}</p>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <PaginationBar
+                    page={movementsPage}
+                    totalPages={movementsTotalPages}
+                    total={movementsTotal}
+                    limit={20}
+                    loading={loadingMovements}
+                    onPageChange={setMovementsPage}
+                    className="border-brand-amber-soft/60 bg-brand-cream/40"
+                  />
+                </div>
               )}
             </div>
           </div>

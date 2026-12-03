@@ -3,6 +3,7 @@ use axum::{
     Json,
 };
 use serde::Deserialize;
+use sqlx::{QueryBuilder, Sqlite};
 
 use crate::{
     auth::{AuthUser, Role},
@@ -15,14 +16,19 @@ use crate::{
     },
     error::AppResult,
     models::{
-        DailyEmailStatusResponse, EmailReportLogItem, EmailReportSettingsResponse,
-        SendDailyEmailRequest, SendDailyEmailResponse, UpdateEmailReportSettingsRequest,
+        build_like_pattern, normalize_pagination, DailyEmailStatusResponse, EmailReportLogItem,
+        EmailReportSettingsResponse, PaginatedResponse, SendDailyEmailRequest,
+        SendDailyEmailResponse, UpdateEmailReportSettingsRequest,
     },
     AppState,
 };
 
 #[derive(Debug, Deserialize)]
 pub struct EmailReportLogsQuery {
+    pub status: Option<String>,
+    pub trigger_type: Option<String>,
+    pub q: Option<String>,
+    pub page: Option<i64>,
     pub limit: Option<i64>,
 }
 
@@ -169,20 +175,80 @@ pub async fn send_test_email_handler(
     Ok(Json(SendDailyEmailResponse { log, message }))
 }
 
+fn push_email_logs_filters<'a>(
+    qb: &mut QueryBuilder<'a, Sqlite>,
+    status: Option<&'a str>,
+    trigger_type: Option<&'a str>,
+    like: Option<&'a str>,
+) {
+    qb.push(" WHERE 1=1");
+    if let Some(st) = status {
+        qb.push(" AND status = ").push_bind(st);
+    }
+    if let Some(tt) = trigger_type {
+        qb.push(" AND trigger_type = ").push_bind(tt);
+    }
+    if let Some(pat) = like {
+        qb.push(" AND (LOWER(business_date) LIKE ")
+            .push_bind(pat)
+            .push(" ESCAPE '\\' OR LOWER(subject) LIKE ")
+            .push_bind(pat)
+            .push(" ESCAPE '\\' OR LOWER(recipients_json) LIKE ")
+            .push_bind(pat)
+            .push(" ESCAPE '\\' OR LOWER(error_message) LIKE ")
+            .push_bind(pat)
+            .push(" ESCAPE '\\')");
+    }
+}
+
 pub async fn list_email_report_logs(
     auth: AuthUser,
     State(state): State<AppState>,
     Query(query): Query<EmailReportLogsQuery>,
-) -> AppResult<Json<Vec<EmailReportLogItem>>> {
+) -> AppResult<Json<PaginatedResponse<EmailReportLogItem>>> {
     auth.require_roles(&[Role::Admin])?;
-    let limit = query.limit.unwrap_or(30).clamp(1, 100);
-    let rows: Vec<EmailReportLogRow> = sqlx::query_as(
-        "SELECT * FROM email_report_logs ORDER BY started_at DESC, id DESC LIMIT ?",
-    )
-    .bind(limit)
-    .fetch_all(&state.pool)
-    .await?;
-    Ok(Json(rows.into_iter().map(EmailReportLogItem::from).collect()))
+    let (page, limit, offset) = normalize_pagination(query.page, query.limit);
+    let status_norm = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase);
+    let trigger_norm = query
+        .trigger_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase);
+    let like = build_like_pattern(query.q.as_deref());
+
+    let mut count_qb: QueryBuilder<'_, Sqlite> =
+        QueryBuilder::new("SELECT COUNT(*) FROM email_report_logs");
+    push_email_logs_filters(
+        &mut count_qb,
+        status_norm.as_deref(),
+        trigger_norm.as_deref(),
+        like.as_deref(),
+    );
+    let (total,): (i64,) = count_qb.build_query_as().fetch_one(&state.pool).await?;
+
+    let mut rows_qb: QueryBuilder<'_, Sqlite> =
+        QueryBuilder::new("SELECT * FROM email_report_logs");
+    push_email_logs_filters(
+        &mut rows_qb,
+        status_norm.as_deref(),
+        trigger_norm.as_deref(),
+        like.as_deref(),
+    );
+    rows_qb
+        .push(" ORDER BY started_at DESC, id DESC LIMIT ")
+        .push_bind(limit)
+        .push(" OFFSET ")
+        .push_bind(offset);
+
+    let rows: Vec<EmailReportLogRow> = rows_qb.build_query_as().fetch_all(&state.pool).await?;
+    let items = rows.into_iter().map(EmailReportLogItem::from).collect();
+    Ok(Json(PaginatedResponse::new(items, total, page, limit)))
 }
 
 pub async fn get_daily_email_status(
