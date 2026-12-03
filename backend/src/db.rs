@@ -1,4 +1,4 @@
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate, Utc};
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
     Sqlite, SqlitePool, Transaction,
@@ -6,6 +6,28 @@ use sqlx::{
 use std::{path::Path, str::FromStr, time::Duration};
 
 use crate::error::{AppError, AppResult};
+
+pub fn wib_offset() -> FixedOffset {
+    FixedOffset::east_opt(7 * 3600).expect("valid WIB (+07:00) offset")
+}
+
+pub fn now_wib() -> DateTime<FixedOffset> {
+    Utc::now().with_timezone(&wib_offset())
+}
+
+pub fn today_wib_date() -> String {
+    now_wib().format("%Y-%m-%d").to_string()
+}
+
+pub fn format_wib_timestamp(dt: DateTime<FixedOffset>) -> String {
+    format!("{} WIB", dt.format("%d-%m-%Y %H:%M:%S"))
+}
+
+pub fn format_date_dmy(ymd: &str) -> String {
+    NaiveDate::parse_from_str(ymd.trim(), "%Y-%m-%d")
+        .map(|d| d.format("%d-%m-%Y").to_string())
+        .unwrap_or_else(|_| ymd.to_string())
+}
 
 /// Returns `(business_date YYYY-MM-DD, rfc3339_timestamp)` from a single clock read
 /// to prevent midnight split inconsistencies.

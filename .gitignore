@@ -18,3 +18,4 @@ dist/
 graphify-out/
 .DS_Store
 Thumbs.db
+start-local-server.bat

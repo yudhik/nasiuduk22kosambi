@@ -1,10 +1,13 @@
 pub mod auth;
 pub mod db;
+pub mod email_report;
 pub mod error;
 pub mod handlers;
 pub mod models;
+pub mod report_pdf;
 
 use auth::AuthConfig;
+use email_report::{EmailSender, LettreSmtpSender, SmtpConfigState};
 use axum::{
     extract::{DefaultBodyLimit, State},
     http::{header, HeaderValue, Method},
@@ -29,6 +32,9 @@ pub struct AppState {
     pub auth_config: AuthConfig,
     pub hash_semaphore: Arc<Semaphore>,
     pub backup_dir: PathBuf,
+    pub smtp_state: SmtpConfigState,
+    pub email_sender: Arc<dyn EmailSender>,
+    pub email_semaphore: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -39,11 +45,29 @@ impl AppState {
             // Cap concurrent Argon2id calls to 2 (~38 MiB peak RAM) to protect 1 vCPU / 956 MiB host
             hash_semaphore: Arc::new(Semaphore::new(2)),
             backup_dir: PathBuf::from("backups"),
+            smtp_state: SmtpConfigState::Unconfigured,
+            email_sender: Arc::new(LettreSmtpSender),
+            email_semaphore: Arc::new(Semaphore::new(1)),
         }
     }
 
     pub fn with_backup_dir(mut self, backup_dir: PathBuf) -> Self {
         self.backup_dir = backup_dir;
+        self
+    }
+
+    pub fn with_smtp_from_env(mut self) -> Self {
+        self.smtp_state = SmtpConfigState::from_env();
+        self
+    }
+
+    pub fn with_email_config(
+        mut self,
+        smtp_state: SmtpConfigState,
+        email_sender: Arc<dyn EmailSender>,
+    ) -> Self {
+        self.smtp_state = smtp_state;
+        self.email_sender = email_sender;
         self
     }
 }
@@ -153,6 +177,25 @@ pub fn build_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
             put(handlers::admin::update_receipt_settings),
         )
         .route("/receipt-settings", get(handlers::admin::get_receipt_settings))
+        .route(
+            "/admin/payment-settings",
+            put(handlers::admin::update_payment_settings),
+        )
+        .route("/payment-settings", get(handlers::admin::get_payment_settings))
+        // Admin: Daily Email PDF Report Settings & Logs
+        .route(
+            "/admin/email-report-settings",
+            get(handlers::email_reports::get_email_report_settings)
+                .put(handlers::email_reports::update_email_report_settings),
+        )
+        .route(
+            "/admin/email-report-settings/test",
+            post(handlers::email_reports::send_test_email_handler),
+        )
+        .route(
+            "/admin/email-report-logs",
+            get(handlers::email_reports::list_email_report_logs),
+        )
         // Daily Store Open / Close Lifecycle
         .route("/store/status", get(handlers::store::get_store_status))
         .route("/store/open", post(handlers::store::open_store))
@@ -210,6 +253,15 @@ pub fn build_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
             "/expense-categories/:id",
             put(handlers::expenses::update_expense_category),
         )
+        // Finance: Menu Cost & Profit (Owner/Admin only)
+        .route(
+            "/finance/menu-costs",
+            get(handlers::finance::list_menu_costs),
+        )
+        .route(
+            "/finance/menu-costs/:id",
+            put(handlers::finance::update_menu_cost),
+        )
         // Promotions (Quota-based discounts + recurring schedules)
         .route(
             "/promotions",
@@ -266,6 +318,14 @@ pub fn build_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route(
             "/reports/daily/export.csv",
             get(handlers::reports::export_daily_csv),
+        )
+        .route(
+            "/reports/daily/email-status",
+            get(handlers::email_reports::get_daily_email_status),
+        )
+        .route(
+            "/reports/daily/send-email",
+            post(handlers::email_reports::send_daily_email_handler),
         )
         .route(
             "/reports/movements",

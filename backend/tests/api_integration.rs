@@ -3,20 +3,27 @@ use axum::{
     http::{header, Method, Request, StatusCode},
 };
 use http_body_util::BodyExt;
+use chrono::TimeZone;
 use nota_digital_backend::{
     auth::{sync_env_admin, unlock_user_by_username, AuthConfig},
     build_router,
-    db::init_pool,
+    db::{init_pool, today_wib_date, wib_offset},
+    email_report::{
+        run_scheduled_tick_at, EmailSendError, EmailSender, OutgoingEmail, SmtpConfig,
+        SmtpConfigState, SmtpTlsMode,
+    },
     models::{
-        AdminUserSummary, AuthUserResponse, DailyExpense, DailyReportResponse,
-        ImportMenuCsvResponse, MenuItem, OrderDetail, PerformanceAnalyticsResponse,
-        PromotionResponse, ReceiptSettings, ResetStoreDayResponse, SalesChannel, StockItem,
-        StoreStatusResponse, UserSessionLog,
+        AdminUserSummary, AuthUserResponse, DailyEmailStatusResponse, DailyExpense,
+        DailyReportResponse, EmailReportLogItem, EmailReportSettingsResponse, ImportMenuCsvResponse,
+        MenuCostsResponse, MenuItem, OrderDetail, PaymentSettings, PerformanceAnalyticsResponse,
+        PromotionResponse, ReceiptSettings, ResetStoreDayResponse, SalesChannel,
+        SendDailyEmailResponse, SingleMenuCostItem, StockItem, StoreStatusResponse, UserSessionLog,
     },
     AppState,
 };
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
+use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 
 fn test_auth_config(max_failed_attempts: i64, lockout_minutes: i64) -> AuthConfig {
@@ -3536,7 +3543,7 @@ async fn payment_methods_and_daily_reconciliation_flow() {
     assert_eq!(paid_b.cash_received, None);
     assert_eq!(paid_b.change_amount, None);
 
-    // 3. Order C (Rp 18.000) with 100% promo -> Rp 0 CASH with cash_received = 0 succeeds
+    // 3. Order C (Rp 18.000): 100% promo is rejected (no free orders), partial promo leaves Rp 8.000 CASH
     let (st, promo_val, _) = send_json_with_cookie(
         &app,
         Method::POST,
@@ -3554,13 +3561,44 @@ async fn payment_methods_and_daily_reconciliation_flow() {
     assert_eq!(st, StatusCode::CREATED);
     let free_promo: PromotionResponse = serde_json::from_value(promo_val).unwrap();
 
+    let (st, partial_promo_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/promotions",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Potong 10rb",
+            "discount_type": "FIXED",
+            "discount_value": 10000,
+            "quota_limit": 5,
+            "regular_only": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let partial_promo: PromotionResponse = serde_json::from_value(partial_promo_val).unwrap();
+
     let order_c = create_regular(1).await;
-    let (st, _, _) = send_json_with_cookie(
+    let (st, err_val, _) = send_json_with_cookie(
         &app,
         Method::POST,
         &format!("/api/orders/{}/promo", order_c.id),
         Some(&cashier_cookie),
         Some(json!({ "promo_id": free_promo.id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        err_val["error"],
+        "Total diskon melanggar ketentuan, promo atau voucher tersebut tidak dapat digunakan"
+    );
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/promo", order_c.id),
+        Some(&cashier_cookie),
+        Some(json!({ "promo_id": partial_promo.id })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -3570,14 +3608,15 @@ async fn payment_methods_and_daily_reconciliation_flow() {
         Method::POST,
         &format!("/api/orders/{}/pay", order_c.id),
         Some(&cashier_cookie),
-        Some(json!({ "payment_method": "CASH", "cash_received": 0 })),
+        Some(json!({ "payment_method": "CASH", "cash_received": 8000 })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     let paid_c: OrderDetail = serde_json::from_value(paid_c_val).unwrap();
-    assert_eq!(paid_c.total_amount, 0);
+    assert_eq!(paid_c.total_amount, 8000);
+    assert_eq!(paid_c.discount_amount, 10000);
     assert_eq!(paid_c.payment_method.as_deref(), Some("CASH"));
-    assert_eq!(paid_c.cash_received, Some(0));
+    assert_eq!(paid_c.cash_received, Some(8000));
     assert_eq!(paid_c.change_amount, Some(0));
 
     // 4. Order D (auto-paid delivery channel, Rp 18.000) -> payment_method = None (Platform / Lainnya)
@@ -3629,8 +3668,8 @@ async fn payment_methods_and_daily_reconciliation_flow() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let report: DailyReportResponse = serde_json::from_value(rep_val).unwrap();
-    assert_eq!(report.revenue.cash_count, 2); // Order A (36k) + Order C (0)
-    assert_eq!(report.revenue.cash_total, 36000);
+    assert_eq!(report.revenue.cash_count, 2); // Order A (36k) + Order C (8k)
+    assert_eq!(report.revenue.cash_total, 44000);
     assert_eq!(report.revenue.qris_count, 1); // Order B (36k)
     assert_eq!(report.revenue.qris_total, 36000);
     assert_eq!(report.revenue.other_paid_count, 1); // Order D GoFood (18k)
@@ -3639,8 +3678,10 @@ async fn payment_methods_and_daily_reconciliation_flow() {
         report.revenue.cash_total + report.revenue.qris_total + report.revenue.other_paid_total,
         report.revenue.paid_total
     );
-    assert_eq!(report.revenue.paid_total, 90000);
+    assert_eq!(report.revenue.paid_total, 98000);
     assert_eq!(report.revenue.paid_count, 4);
+    assert_eq!(report.revenue.total_discounts, 10000);
+    assert_eq!(report.revenue.discounted_orders, 1);
 
     // 7. Verify CSV export contains payment method summary & columns
     let req = Request::builder()
@@ -3653,10 +3694,1451 @@ async fn payment_methods_and_daily_reconciliation_flow() {
     assert_eq!(resp.status(), StatusCode::OK);
     let csv_bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let csv_text = String::from_utf8(csv_bytes.to_vec()).unwrap();
-    assert!(csv_text.contains("Pendapatan Tunai (CASH),2,36000"));
+    assert!(csv_text.contains("Pendapatan Tunai (CASH),2,44000"));
     assert!(csv_text.contains("Pendapatan QRIS,1,36000"));
     assert!(csv_text.contains("Pendapatan Platform / Lainnya,1,18000"));
+    assert!(csv_text.contains("Total Diskon,1,10000"));
     assert!(csv_text.contains("Metode Bayar,Tunai Diterima (Rp),Kembalian (Rp)"));
+    assert!(csv_text.contains(",Diskon (Rp),Total (Rp),"));
     assert!(csv_text.contains(",CASH,50000,14000,"));
     assert!(csv_text.contains(",QRIS,,,"));
+}
+
+#[tokio::test]
+async fn discount_analytics_and_min_payment_rules_flow() {
+    let pool = init_pool("sqlite::memory:", false).await.unwrap();
+    let auth_cfg = test_auth_config(5, 15);
+    sync_env_admin(&pool, &auth_cfg).await.unwrap();
+    let app = build_router(AppState::new(pool.clone(), auth_cfg.clone()), None);
+    let (_, _, admin_cookie_opt) = login_request(&app, "superadmin", "AdminSecret123!").await;
+    let admin_cookie = admin_cookie_opt.unwrap();
+
+    // 1. Default payment settings = (1, 1)
+    let (st, ps_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/payment-settings",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ps: PaymentSettings = serde_json::from_value(ps_val).unwrap();
+    assert_eq!(ps.min_cash_payment, 1);
+    assert_eq!(ps.min_qris_payment, 1);
+
+    // 2. Non-admin cannot update payment settings
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        Some(&admin_cookie),
+        Some(json!({
+            "username": "kasir_rule",
+            "full_name": "Kasir Aturan",
+            "password": "Password123!",
+            "role": "cashier"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (_, _, cashier_cookie_opt) = login_request(&app, "kasir_rule", "Password123!").await;
+    let cashier_cookie = cashier_cookie_opt.unwrap();
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        "/api/admin/payment-settings",
+        Some(&cashier_cookie),
+        Some(json!({ "min_cash_payment": 2000, "min_qris_payment": 5000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Invalid < 1 rejected
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        "/api/admin/payment-settings",
+        Some(&admin_cookie),
+        Some(json!({ "min_cash_payment": 0, "min_qris_payment": 5000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Admin sets Tunai >= 2.000, QRIS >= 5.000
+    let (st, ps_upd_val, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        "/api/admin/payment-settings",
+        Some(&admin_cookie),
+        Some(json!({ "min_cash_payment": 2000, "min_qris_payment": 5000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ps_upd: PaymentSettings = serde_json::from_value(ps_upd_val).unwrap();
+    assert_eq!(ps_upd.min_cash_payment, 2000);
+    assert_eq!(ps_upd.min_qris_payment, 5000);
+
+    // 3. Setup stock, menus (Rp 3.000 & Rp 10.000), and open store
+    let (st, stock_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/stocks",
+        Some(&admin_cookie),
+        Some(json!({ "name": "Bahan Uji", "unit": "porsi" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let stock: StockItem = serde_json::from_value(stock_val).unwrap();
+
+    let (st, m3_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/menus",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Es Teh Uji",
+            "category": "Minuman",
+            "price": 3000,
+            "stock_requirements": [{ "stock_item_id": stock.id, "qty_per_unit": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let menu_3k: MenuItem = serde_json::from_value(m3_val).unwrap();
+
+    let (st, m10_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/menus",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Nasi Uji",
+            "category": "Makanan",
+            "price": 10000,
+            "stock_requirements": [{ "stock_item_id": stock.id, "qty_per_unit": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let menu_10k: MenuItem = serde_json::from_value(m10_val).unwrap();
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/store/open",
+        Some(&admin_cookie),
+        Some(json!({ "stocks": [{ "stock_item_id": stock.id, "initial_stock": 100 }] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 4. Order Rp 3.000 (without discount): QRIS blocked (< 5.000) with "Pilih Tunai", CASH succeeds
+    let (st, o3_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/orders",
+        Some(&cashier_cookie),
+        Some(json!({ "items": [{ "menu_item_id": menu_3k.id, "quantity": 1 }] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let order_3k: OrderDetail = serde_json::from_value(o3_val).unwrap();
+
+    let (st, qris_err, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", order_3k.id),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "QRIS" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(qris_err["error"].as_str().unwrap().contains("Pilih Tunai"));
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", order_3k.id),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "CASH", "cash_received": 5000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 5. Create promo (Rp 5.000) & static voucher (Rp 4.000)
+    let (st, p5_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/promotions",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Promo 5rb",
+            "discount_type": "FIXED",
+            "discount_value": 5000,
+            "quota_limit": 10,
+            "regular_only": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let promo_5k: PromotionResponse = serde_json::from_value(p5_val).unwrap();
+
+    let (st, p9_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/promotions",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Promo 9rb",
+            "discount_type": "FIXED",
+            "discount_value": 9000,
+            "quota_limit": 10,
+            "regular_only": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let promo_9k: PromotionResponse = serde_json::from_value(p9_val).unwrap();
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/vouchers",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Voucher 4rb",
+            "code_mode": "STATIC",
+            "static_code": "HEMAT4K",
+            "display_format": "TEXT",
+            "auto_issue_on_pay": false,
+            "issue_quota_limit": 10,
+            "discount_type": "FIXED",
+            "discount_value": 4000,
+            "redeem_quota_limit": 10,
+            "redeem_regular_only": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Order Rp 10.000: Promo 9rb leaves Rp 1.000 < min(2.000, 5.000) -> rejected, quota untouched
+    let (st, o10_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/orders",
+        Some(&cashier_cookie),
+        Some(json!({ "items": [{ "menu_item_id": menu_10k.id, "quantity": 1 }] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let order_10k: OrderDetail = serde_json::from_value(o10_val).unwrap();
+
+    let (st, err_single, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/promo", order_10k.id),
+        Some(&cashier_cookie),
+        Some(json!({ "promo_id": promo_9k.id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        err_single["error"],
+        "Total diskon melanggar ketentuan, promo atau voucher tersebut tidak dapat digunakan"
+    );
+
+    // Apply Promo 5rb (leaves Rp 5.000 >= 2.000), then Voucher 4rb -> stacked leaves Rp 1.000 < 2.000 -> rejected!
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/promo", order_10k.id),
+        Some(&cashier_cookie),
+        Some(json!({ "promo_id": promo_5k.id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, err_stack, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/voucher", order_10k.id),
+        Some(&cashier_cookie),
+        Some(json!({ "code": "HEMAT4K" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        err_stack["error"],
+        "Total diskon melanggar ketentuan, promo atau voucher tersebut tidak dapat digunakan"
+    );
+
+    // Verify voucher quota was NOT incremented
+    let (redeemed_cnt,): (i64,) =
+        sqlx::query_as("SELECT redeemed_count FROM voucher_campaigns WHERE static_code = 'HEMAT4K'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(redeemed_cnt, 0);
+
+    // Pay order_10k (total Rp 5.000) with QRIS
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", order_10k.id),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "QRIS" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 6. Mirrored check: set Tunai >= 5.000, QRIS >= 2.000 -> Rp 3.000 CASH blocked with "Pilih QRIS"
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        "/api/admin/payment-settings",
+        Some(&admin_cookie),
+        Some(json!({ "min_cash_payment": 5000, "min_qris_payment": 2000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, o10b_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/orders",
+        Some(&cashier_cookie),
+        Some(json!({ "items": [{ "menu_item_id": menu_10k.id, "quantity": 1 }] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let order_10k_b: OrderDetail = serde_json::from_value(o10b_val).unwrap();
+
+    // Redeem Voucher 4rb (leaves Rp 6.000), wait — test Rp 3.000 order for "Pilih QRIS"
+    let (st, o3b_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/orders",
+        Some(&cashier_cookie),
+        Some(json!({ "items": [{ "menu_item_id": menu_3k.id, "quantity": 1 }] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let order_3k_b: OrderDetail = serde_json::from_value(o3b_val).unwrap();
+
+    let (st, cash_err, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", order_3k_b.id),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "CASH", "cash_received": 5000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(cash_err["error"].as_str().unwrap().contains("Pilih QRIS"));
+
+    // Redeem Voucher 4rb on order_10k_b (leaves Rp 6.000) and pay QRIS
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/voucher", order_10k_b.id),
+        Some(&cashier_cookie),
+        Some(json!({ "code": "HEMAT4K" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{}/pay", order_10k_b.id),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "QRIS" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 7. Reset payment settings with nulls -> reverts to (1, 1)
+    let (st, ps_null_val, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        "/api/admin/payment-settings",
+        Some(&admin_cookie),
+        Some(json!({ "min_cash_payment": null, "min_qris_payment": null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ps_null: PaymentSettings = serde_json::from_value(ps_null_val).unwrap();
+    assert_eq!(ps_null.min_cash_payment, 1);
+    assert_eq!(ps_null.min_qris_payment, 1);
+
+    // 8. Check Daily Report voucher_summary & Performance Analytics preset=all
+    let (st, rep_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/reports/daily",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rep: DailyReportResponse = serde_json::from_value(rep_val).unwrap();
+    assert_eq!(rep.revenue.total_discounts, 9000); // 5000 + 4000
+    assert_eq!(rep.revenue.discounted_orders, 2);
+    assert_eq!(rep.promo_summary.len(), 1);
+    assert_eq!(rep.voucher_summary.len(), 1);
+    assert_eq!(rep.voucher_summary[0].campaign_name, "Voucher 4rb");
+    assert_eq!(rep.voucher_summary[0].total_discount, 4000);
+
+    let (st_all, _, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/analytics/performance?preset=all",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_all, StatusCode::BAD_REQUEST);
+
+    let (st_too_long, too_long_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/analytics/performance?preset=custom&from=2026-01-01&to=2026-05-01",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_too_long, StatusCode::BAD_REQUEST);
+    assert!(
+        too_long_val["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("3 bulan")
+    );
+
+    let (st, ana_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/analytics/performance?preset=month",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ana: PerformanceAnalyticsResponse = serde_json::from_value(ana_val).unwrap();
+    assert_eq!(ana.summary.gross_revenue, 23000); // 3000 + 10000 + 10000 (UNPAID order_3k_b excluded)
+    assert_eq!(ana.summary.total_revenue, 14000); // 3000 + 5000 + 6000
+    assert_eq!(ana.summary.total_discounts, 9000);
+    assert_eq!(ana.summary.discounted_orders, 2);
+    assert_eq!(ana.summary.promo_discount_total, 5000);
+    assert_eq!(ana.summary.voucher_discount_total, 4000);
+    assert_eq!(ana.promo_summary.len(), 1);
+    assert_eq!(ana.voucher_summary.len(), 1);
+}
+
+#[tokio::test]
+async fn menu_cost_and_profit_analytics_flow() {
+    let (app, pool, admin_cookie) = setup_app().await;
+
+    // Create owner, cashier, and waiter users
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        Some(&admin_cookie),
+        Some(json!({
+            "username": "owner_cost",
+            "full_name": "Owner Cost",
+            "password": "Password123!",
+            "role": "owner"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        Some(&admin_cookie),
+        Some(json!({
+            "username": "cashier_cost",
+            "full_name": "Kasir Cost",
+            "password": "Password123!",
+            "role": "cashier"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        Some(&admin_cookie),
+        Some(json!({
+            "username": "waiter_cost",
+            "full_name": "Pelayan Cost",
+            "password": "Password123!",
+            "role": "waiter"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let owner_cookie = login_request(&app, "owner_cost", "Password123!").await.2.unwrap();
+    let cashier_cookie = login_request(&app, "cashier_cost", "Password123!").await.2.unwrap();
+    let waiter_cookie = login_request(&app, "waiter_cost", "Password123!").await.2.unwrap();
+
+    // 1. Create two single menus (each with its own stock) and one combo menu
+    let (st, nasi_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/menus",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Nasi Uduk Satuan",
+            "category": "Makanan",
+            "price": 10000,
+            "create_self_stock_qty": 1,
+            "stock_requirements": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let nasi_id = nasi_val["id"].as_i64().unwrap();
+    let nasi_stock_id = nasi_val["stock_requirements"][0]["stock_item_id"]
+        .as_i64()
+        .unwrap();
+
+    let (st, ayam_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/menus",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Ayam Goreng Satuan",
+            "category": "Lauk",
+            "price": 15000,
+            "create_self_stock_qty": 1,
+            "stock_requirements": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let ayam_id = ayam_val["id"].as_i64().unwrap();
+    let ayam_stock_id = ayam_val["stock_requirements"][0]["stock_item_id"]
+        .as_i64()
+        .unwrap();
+
+    let (st, paket_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/menus",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Paket Komplit",
+            "category": "Paket",
+            "price": 23000,
+            "stock_requirements": [
+                { "stock_item_id": nasi_stock_id, "qty_per_unit": 1 },
+                { "stock_item_id": ayam_stock_id, "qty_per_unit": 1 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let paket_id = paket_val["id"].as_i64().unwrap();
+
+    // Verify GET /api/menus does NOT leak cost_price even to waiter/cashier
+    let (st, menus_waiter, _) =
+        send_json_with_cookie(&app, Method::GET, "/api/menus", Some(&waiter_cookie), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let menus_raw = serde_json::to_string(&menus_waiter).unwrap();
+    assert!(!menus_raw.contains("cost_price"));
+    assert!(!menus_raw.contains("unit_cost_snapshot"));
+
+    // 2. RBAC: Waiter and Cashier cannot access /api/finance/menu-costs
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/finance/menu-costs",
+        Some(&waiter_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/finance/menu-costs/{nasi_id}"),
+        Some(&cashier_cookie),
+        Some(json!({ "cost_price": 4000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 3. Open store and place a legacy-style order BEFORE modal is configured (NULL snapshot)
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/store/open",
+        Some(&admin_cookie),
+        Some(json!({
+            "stocks": [
+                { "stock_item_id": nasi_stock_id, "initial_stock": 50 },
+                { "stock_item_id": ayam_stock_id, "initial_stock": 50 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, channels_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/channels",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let regular_cid = channels_val
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Regular")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let (st, order_before_cost, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/orders",
+        Some(&waiter_cookie),
+        Some(json!({
+            "channel_id": regular_cid,
+            "customer_label": "Meja 1",
+            "items": [{ "menu_item_id": nasi_id, "quantity": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let order1_id = order_before_cost["id"].as_i64().unwrap();
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{order1_id}/pay"),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "CASH", "cash_received": 10000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Verify GET /api/orders never exposes unit_cost_snapshot
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let (st, orders_cashier, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        &format!("/api/orders?date={today}"),
+        Some(&cashier_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!serde_json::to_string(&orders_cashier)
+        .unwrap()
+        .contains("unit_cost_snapshot"));
+
+    // While nasi_id has no cost set, report shows unset_cost_qty = 1 and total_cost = 0
+    let (st, rep_unset_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        &format!("/api/reports/daily?date={today}"),
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rep_unset: DailyReportResponse = serde_json::from_value(rep_unset_val).unwrap();
+    assert_eq!(rep_unset.revenue.total_cost, 0);
+    assert_eq!(rep_unset.revenue.sales_profit, 10000);
+    assert_eq!(rep_unset.revenue.unset_cost_qty, 1);
+    assert_eq!(rep_unset.revenue.unset_cost_menu_count, 1);
+    assert!(rep_unset.sales_by_menu[0].has_unset_cost);
+
+    // 4. Owner sets modal on Nasi Uduk = 4000, leaves Ayam unset -> Combo must still be None
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/finance/menu-costs/{paket_id}"),
+        Some(&owner_cookie),
+        Some(json!({ "cost_price": 10000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, updated_nasi_val, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/finance/menu-costs/{nasi_id}"),
+        Some(&owner_cookie),
+        Some(json!({ "cost_price": 4000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let updated_nasi: SingleMenuCostItem = serde_json::from_value(updated_nasi_val).unwrap();
+    assert_eq!(updated_nasi.cost_price, Some(4000));
+    assert_eq!(updated_nasi.unit_profit, Some(6000));
+
+    let (st, costs_partial_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/finance/menu-costs",
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let costs_partial: MenuCostsResponse = serde_json::from_value(costs_partial_val).unwrap();
+    assert_eq!(costs_partial.single_menus.len(), 2);
+    assert_eq!(costs_partial.combo_menus.len(), 1);
+    assert_eq!(costs_partial.combo_menus[0].computed_cost_price, None);
+    assert_eq!(costs_partial.combo_menus[0].missing_components.len(), 1);
+
+    // Set Ayam modal = 9000 -> Combo auto-calculates to 13000 (profit = 10000)
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/finance/menu-costs/{ayam_id}"),
+        Some(&owner_cookie),
+        Some(json!({ "cost_price": 9000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, costs_full_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/finance/menu-costs",
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let costs_full: MenuCostsResponse = serde_json::from_value(costs_full_val).unwrap();
+    assert_eq!(costs_full.combo_menus[0].computed_cost_price, Some(13000));
+    assert_eq!(costs_full.combo_menus[0].computed_profit, Some(10000));
+    assert_eq!(costs_full.summary.configured_single_active, 2);
+    assert_eq!(costs_full.summary.unset_single_active, 0);
+
+    // 5. Place a new order with Paket Komplit + discount promo, pay it, then change Nasi modal to 5000
+    let (st, promo_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/promotions",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Diskon Hemat 3rb",
+            "discount_type": "FIXED",
+            "discount_value": 3000,
+            "min_order_amount": 0,
+            "quota_limit": 5,
+            "regular_only": true,
+            "is_active": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let promo_id = promo_val["id"].as_i64().unwrap();
+
+    let (st, order2_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/orders",
+        Some(&waiter_cookie),
+        Some(json!({
+            "channel_id": regular_cid,
+            "customer_label": "Meja 2",
+            "items": [{ "menu_item_id": paket_id, "quantity": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let order2_id = order2_val["id"].as_i64().unwrap();
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{order2_id}/promo"),
+        Some(&cashier_cookie),
+        Some(json!({ "promo_id": promo_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{order2_id}/pay"),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "QRIS" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Add an expense of 5000 to verify separation between sales_profit and net_profit
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/expenses",
+        Some(&owner_cookie),
+        Some(json!({
+            "business_date": today,
+            "title": "Gas LPG",
+            "category": "Operasional",
+            "amount": 5000
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Change Nasi modal from 4000 -> 5000:
+    // - order1 (created with NULL snapshot) falls back to current modal 5000
+    // - order2 (created after modal set, snapshot = 13000) keeps snapshot 13000
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/finance/menu-costs/{nasi_id}"),
+        Some(&owner_cookie),
+        Some(json!({ "cost_price": 5000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Verify Daily Report:
+    // paid_total = 10000 + (23000 - 3000) = 30000
+    // total_cost = 5000 (order1 fallback) + 13000 (order2 snapshot) = 18000
+    // sales_profit = 30000 - 18000 = 12000
+    // net_profit (Arus Kas Bersih) = 30000 - 5000 = 25000
+    let (st, rep_final_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        &format!("/api/reports/daily?date={today}"),
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rep_final: DailyReportResponse = serde_json::from_value(rep_final_val).unwrap();
+    assert_eq!(rep_final.revenue.paid_total, 30000);
+    assert_eq!(rep_final.revenue.total_discounts, 3000);
+    assert_eq!(rep_final.revenue.total_cost, 18000);
+    assert_eq!(rep_final.revenue.sales_profit, 12000);
+    assert_eq!(rep_final.revenue.net_profit, 25000);
+    assert_eq!(rep_final.revenue.unset_cost_qty, 0);
+
+    // Verify Performance Analytics matches
+    let (st, ana_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/analytics/performance?preset=today",
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ana: PerformanceAnalyticsResponse = serde_json::from_value(ana_val).unwrap();
+    assert_eq!(ana.summary.total_revenue, 30000);
+    assert_eq!(ana.summary.total_cost, 18000);
+    assert_eq!(ana.summary.sales_profit, 12000);
+    assert_eq!(ana.summary.net_profit, 25000);
+
+    // Verify CSV export includes Total Modal Menu, Untung Penjualan, Arus Kas Bersih, and PENJUALAN PER MENU
+    let csv_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/reports/daily/export.csv?date={today}"))
+        .header(header::COOKIE, &owner_cookie)
+        .body(Body::empty())
+        .unwrap();
+    let csv_res = app.clone().oneshot(csv_req).await.unwrap();
+    assert_eq!(csv_res.status(), StatusCode::OK);
+    let csv_bytes = csv_res.into_body().collect().await.unwrap().to_bytes();
+    let csv_text = String::from_utf8(csv_bytes.to_vec()).unwrap();
+    assert!(csv_text.contains("Total Modal Menu,,18000"));
+    assert!(csv_text.contains("Untung Penjualan,,12000"));
+    assert!(csv_text.contains("Arus Kas Bersih,,25000"));
+    assert!(csv_text.contains("PENJUALAN PER MENU"));
+
+    // Verify direct DB snapshot column values
+    let (snap1,): (Option<i64>,) =
+        sqlx::query_as("SELECT unit_cost_snapshot FROM order_items WHERE order_id = ?")
+            .bind(order1_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(snap1, None);
+    let (snap2,): (Option<i64>,) =
+        sqlx::query_as("SELECT unit_cost_snapshot FROM order_items WHERE order_id = ?")
+            .bind(order2_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(snap2, Some(13000));
+}
+
+#[derive(Default)]
+struct MockEmailSender {
+    sent: Mutex<Vec<OutgoingEmail>>,
+    next_error: Mutex<Option<EmailSendError>>,
+}
+
+#[axum::async_trait]
+impl EmailSender for MockEmailSender {
+    async fn send(&self, _smtp: &SmtpConfig, email: OutgoingEmail) -> Result<(), EmailSendError> {
+        if let Some(err) = self.next_error.lock().unwrap().take() {
+            return Err(err);
+        }
+        self.sent.lock().unwrap().push(email);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn daily_email_pdf_report_rbac_validation_and_scheduler_flow() {
+    let cfg = test_auth_config(5, 15);
+    let pool = init_pool("sqlite::memory:", false)
+        .await
+        .expect("failed to init in-memory sqlite");
+    sync_env_admin(&pool, &cfg)
+        .await
+        .expect("failed to sync env admin");
+
+    let mock_sender = Arc::new(MockEmailSender::default());
+    let smtp_state = SmtpConfigState::Configured(SmtpConfig {
+        host: "smtp.gmail.com".to_string(),
+        port: 587,
+        tls_mode: SmtpTlsMode::StartTls,
+        username: "warung@gmail.com".to_string(),
+        password: "super-secret-app-password".to_string(),
+        from_email: "warung@gmail.com".to_string(),
+        from_name: "Nasi Uduk 22 Kosambi".to_string(),
+    });
+    let state = AppState::new(pool.clone(), cfg.clone())
+        .with_email_config(smtp_state, mock_sender.clone());
+    let app = build_router(state.clone(), None);
+
+    let (st, _, admin_cookie_opt) =
+        login_request(&app, &cfg.admin_username, &cfg.admin_password).await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_cookie = admin_cookie_opt.unwrap();
+
+    // Create owner, cashier, and waiter accounts
+    for (username, role) in [
+        ("owner_mail", "owner"),
+        ("cashier_mail", "cashier"),
+        ("waiter_mail", "waiter"),
+    ] {
+        let (cst, _, _) = send_json_with_cookie(
+            &app,
+            Method::POST,
+            "/api/admin/users",
+            Some(&admin_cookie),
+            Some(json!({
+                "username": username,
+                "full_name": username,
+                "password": "Password123!",
+                "role": role
+            })),
+        )
+        .await;
+        assert_eq!(cst, StatusCode::CREATED);
+    }
+
+    let owner_cookie = login_request(&app, "owner_mail", "Password123!").await.2.unwrap();
+    let cashier_cookie = login_request(&app, "cashier_mail", "Password123!").await.2.unwrap();
+    let waiter_cookie = login_request(&app, "waiter_mail", "Password123!").await.2.unwrap();
+
+    // 1. Default settings check (23:30 WIB, disabled, secrets never leaked)
+    let (st, cfg_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/admin/email-report-settings",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let raw_json = cfg_val.to_string();
+    assert!(!raw_json.contains("super-secret-app-password"));
+    let settings: EmailReportSettingsResponse = serde_json::from_value(cfg_val).unwrap();
+    assert!(!settings.enabled);
+    assert_eq!(settings.send_time_wib, "23:30");
+    assert!(settings.recipients.is_empty());
+    assert!(settings.smtp.configured);
+
+    // 2. RBAC enforcement
+    for forbidden_cookie in [&waiter_cookie, &cashier_cookie] {
+        let (st, _, _) = send_json_with_cookie(
+            &app,
+            Method::GET,
+            "/api/reports/daily/email-status",
+            Some(forbidden_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let (st, _, _) = send_json_with_cookie(
+            &app,
+            Method::POST,
+            "/api/reports/daily/send-email",
+            Some(forbidden_cookie),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    // Owner cannot access admin email settings or logs
+    for (method, path) in [
+        (Method::GET, "/api/admin/email-report-settings"),
+        (Method::GET, "/api/admin/email-report-logs"),
+    ] {
+        let (st, _, _) =
+            send_json_with_cookie(&app, method, path, Some(&owner_cookie), None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/admin/email-report-settings/test",
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        "/api/admin/email-report-settings",
+        Some(&owner_cookie),
+        Some(json!({ "enabled": true, "send_time_wib": "23:30", "recipients": ["a@b.com"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Owner CAN check email status (initially cannot send until recipients are configured)
+    let (st, status_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/reports/daily/email-status",
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let email_status: DailyEmailStatusResponse = serde_json::from_value(status_val).unwrap();
+    assert!(!email_status.can_send);
+    assert!(email_status.smtp_configured);
+
+    // 3. Input validation guards
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        "/api/admin/email-report-settings",
+        Some(&admin_cookie),
+        Some(json!({ "enabled": true, "send_time_wib": "25:00", "recipients": ["a@b.com"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        "/api/admin/email-report-settings",
+        Some(&admin_cookie),
+        Some(json!({ "enabled": true, "send_time_wib": "23:30", "recipients": [] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        "/api/admin/email-report-settings",
+        Some(&admin_cookie),
+        Some(json!({
+            "enabled": false,
+            "send_time_wib": "23:30",
+            "recipients": ["evil@example.com\r\nBcc:leak@example.com"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 4. Save recipients + send Test email + verify 30s cooldown
+    let (st, saved_val, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        "/api/admin/email-report-settings",
+        Some(&admin_cookie),
+        Some(json!({
+            "enabled": false,
+            "send_time_wib": "23:30",
+            "recipients": [" Owner@Warung.ID ", "owner@warung.id", "partner@warung.id"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let saved: EmailReportSettingsResponse = serde_json::from_value(saved_val).unwrap();
+    assert_eq!(
+        saved.recipients,
+        vec!["owner@warung.id".to_string(), "partner@warung.id".to_string()]
+    );
+
+    let (st, test_res_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/admin/email-report-settings/test",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let test_res: SendDailyEmailResponse = serde_json::from_value(test_res_val).unwrap();
+    assert_eq!(test_res.log.trigger_type, "TEST");
+    assert_eq!(test_res.log.status, "SENT");
+    assert_eq!(test_res.log.recipient_count, 2);
+
+    // Second immediate test should hit 429 cooldown
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/admin/email-report-settings/test",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+
+    // 5. Future date rejected on manual send
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/reports/daily/send-email",
+        Some(&owner_cookie),
+        Some(json!({ "business_date": "2099-01-01" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 6. Owner sends manual report on zero-activity day (store NOT_OPENED, 0 orders/expenses)
+    let today_wib = today_wib_date();
+    let (st, zero_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/reports/daily/send-email",
+        Some(&owner_cookie),
+        Some(json!({ "business_date": today_wib })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let zero_res: SendDailyEmailResponse = serde_json::from_value(zero_val).unwrap();
+    assert!(zero_res.log.is_zero_activity);
+    assert_eq!(zero_res.log.pdf_bytes, 0);
+    // Owner should not receive the recipient email list in SendDailyEmailResponse
+    assert!(zero_res.log.recipients.is_empty());
+    assert_eq!(zero_res.log.recipient_count, 2);
+    {
+        let sent = mock_sender.sent.lock().unwrap();
+        let last = sent.last().unwrap();
+        assert!(last.attachment.is_none());
+        assert!(last.body_text.contains("Tidak ada aktivitas/transaksi hari ini"));
+    }
+
+    // Immediate second manual send hits 429 cooldown
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/reports/daily/send-email",
+        Some(&owner_cookie),
+        Some(json!({ "business_date": today_wib })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+
+    // Age previous manual log so we can verify active-day PDF send cleanly without sleeping 30s
+    sqlx::query("UPDATE email_report_logs SET started_at = '2020-01-01T00:00:00+07:00' WHERE trigger_type = 'MANUAL'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 7. Create active day with loss-making menu (!!!), expense, and paid order
+    let (st, menu_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/menus",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Tempe Cuci Gudang",
+            "category": "Lauk",
+            "price": 10000,
+            "create_self_stock_qty": 1,
+            "stock_requirements": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let menu_id = menu_val["id"].as_i64().unwrap();
+    let stock_id = menu_val["stock_requirements"][0]["stock_item_id"]
+        .as_i64()
+        .unwrap();
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/finance/menu-costs/{menu_id}"),
+        Some(&owner_cookie),
+        Some(json!({ "cost_price": 14000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/store/open",
+        Some(&owner_cookie),
+        Some(json!({ "stocks": [{ "stock_item_id": stock_id, "initial_stock": 10 }] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, channels_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/channels?active_only=true",
+        Some(&waiter_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let reg_cid = serde_json::from_value::<Vec<SalesChannel>>(channels_val)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.code == "regular")
+        .unwrap()
+        .id;
+
+    let (st, order_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/orders",
+        Some(&waiter_cookie),
+        Some(json!({
+            "channel_id": reg_cid,
+            "customer_label": "Bungkus",
+            "items": [{ "menu_item_id": menu_id, "quantity": 2 }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let order_id = order_val["id"].as_i64().unwrap();
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{order_id}/pay"),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "CASH", "cash_received": 20000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/expenses",
+        Some(&owner_cookie),
+        Some(json!({
+            "business_date": today_wib,
+            "title": "Plastik",
+            "category": "Operasional",
+            "amount": 3000
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, pdf_res_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/reports/daily/send-email",
+        Some(&owner_cookie),
+        Some(json!({ "business_date": today_wib })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pdf_res: SendDailyEmailResponse = serde_json::from_value(pdf_res_val).unwrap();
+    assert!(!pdf_res.log.is_zero_activity);
+    assert!(pdf_res.log.pdf_bytes > 500);
+    {
+        let sent = mock_sender.sent.lock().unwrap();
+        let last = sent.last().unwrap();
+        let (fname, bytes) = last.attachment.as_ref().expect("PDF attachment present");
+        assert!(fname.ends_with(".pdf"));
+        let pdf_txt = String::from_utf8_lossy(bytes);
+        assert!(pdf_txt.starts_with("%PDF-"));
+        assert!(pdf_txt.trim_end().ends_with("%%EOF"));
+        assert!(pdf_txt.contains("!!! Tempe Cuci Gudang"));
+    }
+
+    // 8. Scheduler deterministic checks: min_schedule_date gate, transient retry, and idempotency
+    sqlx::query(
+        "UPDATE email_report_settings SET enabled = 1, send_time_wib = '23:30', min_schedule_date = '2026-12-03' WHERE id = 1",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let wib = wib_offset();
+    // Before min_schedule_date even at 23:45 -> skip
+    let t_prev = wib.with_ymd_and_hms(2026, 12, 2, 23, 45, 0).unwrap();
+    assert!(run_scheduled_tick_at(&state, t_prev).await.unwrap().is_none());
+
+    // On target date before 23:30 -> skip
+    let t_early = wib.with_ymd_and_hms(2026, 12, 3, 23, 29, 0).unwrap();
+    assert!(run_scheduled_tick_at(&state, t_early).await.unwrap().is_none());
+
+    // Transient failure at 23:30 -> recorded as FAILED attempt 1 with retry scheduled
+    *mock_sender.next_error.lock().unwrap() = Some(EmailSendError {
+        retryable: true,
+        message: "Koneksi sementara terputus".to_string(),
+    });
+    let t_due = wib.with_ymd_and_hms(2026, 12, 3, 23, 30, 0).unwrap();
+    let fail_log = run_scheduled_tick_at(&state, t_due).await.unwrap().unwrap();
+    assert_eq!(fail_log.status, "FAILED");
+    assert_eq!(fail_log.attempt_count, 1);
+    assert!(fail_log.next_retry_at.is_some());
+
+    // Before backoff expires (+5m from 23:30 = 23:35) -> skipped
+    let t_too_soon = wib.with_ymd_and_hms(2026, 12, 3, 23, 34, 0).unwrap();
+    assert!(run_scheduled_tick_at(&state, t_too_soon).await.unwrap().is_none());
+
+    // After +5m backoff expires -> retries naturally and succeeds
+    let t_retry = wib.with_ymd_and_hms(2026, 12, 3, 23, 36, 0).unwrap();
+    let ok_log = run_scheduled_tick_at(&state, t_retry).await.unwrap().unwrap();
+    assert_eq!(ok_log.status, "SENT");
+    assert_eq!(ok_log.attempt_count, 2);
+
+    // Subsequent ticks same day never duplicate
+    let t_dup = wib.with_ymd_and_hms(2026, 12, 3, 23, 40, 0).unwrap();
+    assert!(run_scheduled_tick_at(&state, t_dup).await.unwrap().is_none());
+
+    // Verify Admin logs endpoint returns recent entries
+    let (st, logs_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/admin/email-report-logs?limit=10",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let logs: Vec<EmailReportLogItem> = serde_json::from_value(logs_val).unwrap();
+    assert!(logs.len() >= 4);
+
+    // 9. Exhaust MAX_SCHEDULED_ATTEMPTS (3) across midnight without duplicate 4th attempt
+    sqlx::query(
+        "UPDATE email_report_settings SET enabled = 1, send_time_wib = '23:55', min_schedule_date = '2026-12-04' WHERE id = 1",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    *mock_sender.next_error.lock().unwrap() = Some(EmailSendError {
+        retryable: true,
+        message: "SMTP sibuk".into(),
+    });
+    let att1 = run_scheduled_tick_at(&state, wib.with_ymd_and_hms(2026, 12, 4, 23, 55, 0).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(att1.status, "FAILED");
+    assert_eq!(att1.attempt_count, 1);
+
+    // Retry #2 crosses midnight into 2026-12-05 00:01 WIB!
+    *mock_sender.next_error.lock().unwrap() = Some(EmailSendError {
+        retryable: true,
+        message: "SMTP masih sibuk".into(),
+    });
+    let att2 = run_scheduled_tick_at(&state, wib.with_ymd_and_hms(2026, 12, 5, 0, 1, 0).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(att2.business_date, "2026-12-04");
+    assert_eq!(att2.attempt_count, 2);
+    assert!(att2.next_retry_at.is_some());
+
+    // Retry #3 exhausts retries -> next_retry_at becomes None
+    *mock_sender.next_error.lock().unwrap() = Some(EmailSendError {
+        retryable: true,
+        message: "SMTP tetap gagal".into(),
+    });
+    let att3 = run_scheduled_tick_at(&state, wib.with_ymd_and_hms(2026, 12, 5, 0, 17, 0).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(att3.attempt_count, 3);
+    assert_eq!(att3.status, "FAILED");
+    assert!(att3.next_retry_at.is_none());
+
+    // No 4th attempt is made
+    assert!(
+        run_scheduled_tick_at(&state, wib.with_ymd_and_hms(2026, 12, 5, 1, 0, 0).unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 10. Global stale PENDING sweep handles MANUAL / TEST rows older than 300s
+    sqlx::query(
+        "INSERT INTO email_report_logs (business_date, trigger_type, status, started_at) VALUES ('2026-12-05', 'MANUAL', 'PENDING', '2026-12-05T10:00:00+07:00')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        run_scheduled_tick_at(&state, wib.with_ymd_and_hms(2026, 12, 5, 10, 6, 0).unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (swept_status,): (String,) = sqlx::query_as(
+        "SELECT status FROM email_report_logs WHERE business_date = '2026-12-05' AND trigger_type = 'MANUAL'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(swept_status, "FAILED");
+
+    // 11. Manual failure returns 502 and transitions log to FAILED (no hanging PENDING)
+    sqlx::query("UPDATE email_report_logs SET started_at = '2020-01-01T00:00:00+07:00' WHERE trigger_type = 'MANUAL'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    *mock_sender.next_error.lock().unwrap() = Some(EmailSendError {
+        retryable: false,
+        message: "Autentikasi gagal".into(),
+    });
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/reports/daily/send-email",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY);
 }

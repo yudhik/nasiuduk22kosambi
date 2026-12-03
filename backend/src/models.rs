@@ -210,6 +210,20 @@ pub struct ResetStoreDayResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct PaymentSettings {
+    pub min_cash_payment: i64,
+    pub min_qris_payment: i64,
+    pub updated_at: String,
+    pub updated_by_username: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdatePaymentSettingsRequest {
+    pub min_cash_payment: Option<i64>,
+    pub min_qris_payment: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct ReceiptSettings {
     pub header_text: String,
     pub footer_text: String,
@@ -791,6 +805,13 @@ pub struct PromoUsageSummary {
     pub total_discount: i64,
 }
 
+#[derive(Debug, Serialize, Deserialize, FromRow)]
+pub struct VoucherUsageSummary {
+    pub campaign_name: String,
+    pub order_count: i64,
+    pub total_discount: i64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RevenueSummary {
     pub paid_total: i64,
@@ -807,6 +828,11 @@ pub struct RevenueSummary {
     pub voided_count: i64,
     pub total_portions_sold: i64,
     pub total_discounts: i64,
+    pub discounted_orders: i64,
+    pub total_cost: i64,
+    pub sales_profit: i64,
+    pub unset_cost_qty: i64,
+    pub unset_cost_menu_count: i64,
     pub total_expenses: i64,
     pub net_profit: i64,
 }
@@ -822,7 +848,7 @@ pub struct ChannelSalesSummary {
     pub unpaid_revenue: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, FromRow)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct MenuSalesSummary {
     pub menu_item_id: i64,
     pub menu_name: String,
@@ -830,6 +856,10 @@ pub struct MenuSalesSummary {
     pub total_revenue: i64,
     pub paid_revenue: i64,
     pub unpaid_revenue: i64,
+    pub paid_quantity: i64,
+    pub paid_cost: i64,
+    pub paid_profit: i64,
+    pub has_unset_cost: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -856,6 +886,7 @@ pub struct DailyReportResponse {
     pub sales_by_channel: Vec<ChannelSalesSummary>,
     pub sales_by_menu: Vec<MenuSalesSummary>,
     pub promo_summary: Vec<PromoUsageSummary>,
+    pub voucher_summary: Vec<VoucherUsageSummary>,
     pub expenses: Vec<DailyExpense>,
     pub stock_reconciliation: Vec<StockReconciliationRow>,
 }
@@ -884,7 +915,16 @@ pub struct StockMovement {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AnalyticsSummary {
+    pub gross_revenue: i64,
     pub total_revenue: i64,
+    pub total_discounts: i64,
+    pub discounted_orders: i64,
+    pub promo_discount_total: i64,
+    pub voucher_discount_total: i64,
+    pub total_cost: i64,
+    pub sales_profit: i64,
+    pub unset_cost_qty: i64,
+    pub unset_cost_menu_count: i64,
     pub total_expenses: i64,
     pub net_profit: i64,
     pub total_orders: i64,
@@ -901,6 +941,8 @@ pub struct DailyPerformancePoint {
     pub business_date: String,
     pub store_status: String,
     pub revenue: i64,
+    pub total_cost: i64,
+    pub sales_profit: i64,
     pub expenses: i64,
     pub net_profit: i64,
     pub order_count: i64,
@@ -966,6 +1008,8 @@ pub struct PerformanceAnalyticsResponse {
     pub peak_hours: Vec<PeakHourStat>,
     pub by_weekday: Vec<WeekdayStat>,
     pub user_order_intervals: Vec<UserOrderIntervalStat>,
+    pub promo_summary: Vec<PromoUsageSummary>,
+    pub voucher_summary: Vec<VoucherUsageSummary>,
 }
 
 // ===== Auth & User Management Models =====
@@ -1067,4 +1111,122 @@ pub struct AuthEventLog {
     pub detail: String,
     pub ip_address: String,
     pub created_at: String,
+}
+
+// ===== Finance (Menu Cost & Profit) =====
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SingleMenuCostItem {
+    pub menu_item_id: i64,
+    pub name: String,
+    pub category: String,
+    pub price: i64,
+    pub is_active: i64,
+    pub cost_price: Option<i64>,
+    pub unit_profit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ComboMenuCostItem {
+    pub menu_item_id: i64,
+    pub name: String,
+    pub category: String,
+    pub price: i64,
+    pub is_active: i64,
+    pub computed_cost_price: Option<i64>,
+    pub computed_profit: Option<i64>,
+    pub missing_components: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MenuCostSummaryCounts {
+    pub total_single_active: i64,
+    pub configured_single_active: i64,
+    pub unset_single_active: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MenuCostsResponse {
+    pub single_menus: Vec<SingleMenuCostItem>,
+    pub combo_menus: Vec<ComboMenuCostItem>,
+    pub summary: MenuCostSummaryCounts,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateMenuCostRequest {
+    pub cost_price: Option<i64>,
+}
+
+// ===== Daily Email PDF Reports =====
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmtpStatusInfo {
+    pub configured: bool,
+    pub status: String, // "CONFIGURED" | "UNCONFIGURED" | "INVALID"
+    pub message: String,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub tls_mode: Option<String>,
+    pub from_address: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailReportLogItem {
+    pub id: i64,
+    pub business_date: String,
+    pub trigger_type: String,
+    pub status: String,
+    pub is_zero_activity: bool,
+    pub recipients: Vec<String>,
+    pub recipient_count: i64,
+    pub subject: String,
+    pub pdf_bytes: i64,
+    pub attempt_count: i64,
+    pub next_retry_at: Option<String>,
+    pub error_message: String,
+    pub triggered_by_username: String,
+    pub started_at: String,
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailReportSettingsResponse {
+    pub enabled: bool,
+    pub send_time_wib: String,
+    pub recipients: Vec<String>,
+    pub min_schedule_date: Option<String>,
+    pub next_scheduled_run_wib: Option<String>,
+    pub updated_at: String,
+    pub updated_by_username: String,
+    pub smtp: SmtpStatusInfo,
+    pub last_log: Option<EmailReportLogItem>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateEmailReportSettingsRequest {
+    pub enabled: bool,
+    pub send_time_wib: String,
+    pub recipients: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyEmailStatusResponse {
+    pub can_send: bool,
+    pub smtp_configured: bool,
+    pub recipient_count: i64,
+    pub enabled: bool,
+    pub send_time_wib: String,
+    pub last_sent_at: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SendDailyEmailRequest {
+    pub business_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendDailyEmailResponse {
+    pub log: EmailReportLogItem,
+    pub message: String,
 }

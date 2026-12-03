@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useState } from 'react';
 import { Banknote, CheckCircle2, QrCode, Smartphone } from 'lucide-react';
 import { BottomSheet } from './BottomSheet';
-import type { OrderDetail, PaymentMethod, PayOrderPayload } from '../types';
+import type { OrderDetail, PaymentMethod, PaymentSettings, PayOrderPayload } from '../types';
 import {
   formatRupiah,
   formatThousandsInput,
@@ -10,6 +10,7 @@ import {
 
 interface PayOrderModalProps {
   order: OrderDetail | null;
+  paymentSettings?: PaymentSettings | null;
   submitting: boolean;
   onClose: () => void;
   onConfirm: (order: OrderDetail, payload: PayOrderPayload) => Promise<void>;
@@ -19,6 +20,7 @@ const MAX_CASH_RECEIVED = 1_000_000_000;
 
 export function PayOrderModal({
   order,
+  paymentSettings,
   submitting,
   onClose,
   onConfirm,
@@ -36,6 +38,40 @@ export function PayOrderModal({
   }, [order]);
 
   const totalAmount = order?.total_amount ?? 0;
+  const minCash = Math.max(1, paymentSettings?.min_cash_payment ?? 1);
+  const minQris = Math.max(1, paymentSettings?.min_qris_payment ?? 1);
+  const hasDiscount = (order?.discount_amount ?? 0) > 0;
+
+  const minPaymentError = useMemo(() => {
+    if (!order) return null;
+    if (method === 'CASH' && totalAmount < minCash) {
+      const qrisOk = totalAmount >= minQris;
+      if (qrisOk && hasDiscount) {
+        return `Total tagihan ${formatRupiah(totalAmount)} kurang dari minimal bayar Tunai (${formatRupiah(minCash)}). Pilih QRIS atau hapus promo/voucher dulu.`;
+      }
+      if (qrisOk) {
+        return `Total tagihan ${formatRupiah(totalAmount)} kurang dari minimal bayar Tunai (${formatRupiah(minCash)}). Pilih QRIS.`;
+      }
+      if (hasDiscount) {
+        return `Total tagihan ${formatRupiah(totalAmount)} kurang dari minimal bayar Tunai (${formatRupiah(minCash)}). Hapus promo/voucher dulu.`;
+      }
+      return `Total tagihan ${formatRupiah(totalAmount)} kurang dari minimal bayar Tunai (${formatRupiah(minCash)}).`;
+    }
+    if (method === 'QRIS' && totalAmount < minQris) {
+      const cashOk = totalAmount >= minCash;
+      if (cashOk && hasDiscount) {
+        return `Total tagihan ${formatRupiah(totalAmount)} kurang dari minimal bayar QRIS (${formatRupiah(minQris)}). Pilih Tunai atau hapus promo/voucher dulu.`;
+      }
+      if (cashOk) {
+        return `Total tagihan ${formatRupiah(totalAmount)} kurang dari minimal bayar QRIS (${formatRupiah(minQris)}). Pilih Tunai.`;
+      }
+      if (hasDiscount) {
+        return `Total tagihan ${formatRupiah(totalAmount)} kurang dari minimal bayar QRIS (${formatRupiah(minQris)}). Hapus promo/voucher dulu.`;
+      }
+      return `Total tagihan ${formatRupiah(totalAmount)} kurang dari minimal bayar QRIS (${formatRupiah(minQris)}).`;
+    }
+    return null;
+  }, [order, method, totalAmount, minCash, minQris, hasDiscount]);
 
   const parsedCash = useMemo(() => {
     const trimmed = cashText.trim();
@@ -68,6 +104,11 @@ export function PayOrderModal({
   const handleSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     setLocalError(null);
+
+    if (minPaymentError) {
+      setLocalError(minPaymentError);
+      return;
+    }
 
     if (method === 'CASH') {
       if (parsedCash === null) {
@@ -114,7 +155,7 @@ export function PayOrderModal({
           </button>
           <button
             type="button"
-            disabled={submitting || (method === 'CASH' && !isCashValid)}
+            disabled={submitting || Boolean(minPaymentError) || (method === 'CASH' && !isCashValid)}
             onClick={() => void handleSubmit()}
             className="inline-flex h-11 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 text-sm font-bold text-white shadow-sm hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
@@ -265,9 +306,12 @@ export function PayOrderModal({
           </div>
         )}
 
-        {localError && (
-          <p className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">
-            {localError}
+        {(minPaymentError || localError) && (
+          <p
+            role="alert"
+            className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700"
+          >
+            {minPaymentError ?? localError}
           </p>
         )}
       </form>

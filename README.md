@@ -10,8 +10,8 @@ Aplikasi web POS & kontrol stok harian untuk **Nasi Uduk 22 Kosambi - Mpok Indri
 - **Unified Login** dengan hierarki hak akses bertingkat (`Pelayan` → `Kasir` → `Pemilik` → `Administrator`):
   - **Pelayan (`waiter`)**: Catat Nota saja.
   - **Kasir (`cashier`)**: Catat Nota + Kasir & Daftar Nota + cetak struk 58mm.
-  - **Pemilik (`owner`)**: Catat Nota, Kasir, Menu & Stok (Buka/Tutup Toko), **Pengeluaran**, **Laporan & Analitik**, serta Void nota `PAID`.
-  - **Administrator (`admin`)**: Akses penuh termasuk **Admin (Kelola Pengguna, Riwayat Sesi, Log Keamanan, Konfigurasi Header/Footer Nota)**, membuka akun terkunci, serta **Reset & Rollback Operasional Hari Ini**.
+  - **Pemilik (`owner`)**: Catat Nota, Kasir, Menu & Stok (Buka/Tutup Toko), **Keuangan** (Pengeluaran & Modal/Untung Menu), **Laporan & Analitik**, serta Void nota `PAID`.
+  - **Administrator (`admin`)**: Akses penuh termasuk **Admin (Kelola Pengguna, Riwayat Sesi, Log Keamanan, Konfigurasi Header/Footer Nota, Minimal Pembayaran, Pengaturan Laporan Email PDF)**, membuka akun terkunci, serta **Reset & Rollback Operasional Hari Ini**.
 - **Session & Audit Keamanan**:
   - Password di-hash menggunakan **Argon2id** (dijalankan pada worker thread dengan concurrency guard).
   - Cookie sesi `HttpOnly; SameSite=Strict` (+ `Secure` saat `COOKIE_SECURE=true`), mencatat waktu `login_at`, `logout_at`, dan seluruh `auth_events` (berhasil, gagal, terkunci, dibuka).
@@ -62,24 +62,29 @@ Aplikasi web POS & kontrol stok harian untuk **Nasi Uduk 22 Kosambi - Mpok Indri
   - Pengaturan gaya baris pertama header: **Cetak Tebal (Bold + Double-Strike)** dan **Ukuran Font ESC/POS** (`Normal 1x1`, `Tinggi 1x2`, `Lebar 2x1`, `Besar 2x2`) lengkap dengan live preview 58mm.
   - **Bagian Ulasan Pelanggan (`0009_receipt_review_section.sql`):** Toggle QR Review (mis. Google Maps / IG / WhatsApp, maks. 200 karakter URL) di bawah footer struk `PAID`. Saat aktif, pemberian voucher otomatis & manual **otomatis dijeda** agar struk 58mm tidak mencetak 2 QR (penukaran voucher lama tetap berjalan normal).
 
-### 6. Pengeluaran Toko (Tab Khusus Pemilik & Admin)
-- **Bebas Status Buka/Tutup Toko**: Pemilik dan Admin dapat mencatat, mengedit, dan menghapus pengeluaran kapan saja (`BELUM BUKA`, `BUKA`, maupun `TUTUP`) dengan pemilihan **tanggal bebas (`business_date`)**.
+### 6. Keuangan Toko: Pengeluaran & Modal/Untung per Menu (Tab Khusus Pemilik & Admin)
+- **Pengeluaran Harian**: Pemilik dan Admin dapat mencatat, mengedit, dan menghapus pengeluaran kapan saja (`BELUM BUKA`, `BUKA`, maupun `TUTUP`) dengan pemilihan **tanggal bebas (`business_date`)**.
 - **Sinkronisasi Otomatis Hari Tutup**: Perubahan pengeluaran pada hari yang sudah ditutup otomatis memperbarui `total_expenses` dan `net_profit` di `store_days`.
 - **Kategori Pengeluaran Dinamis (`expense_categories`)**: Kategori dapat ditambah, diubah nama (otomatis memperbarui label pada catatan pengeluaran), dan dinonaktifkan tanpa menghapus histori.
 - **Grafik Perbandingan Persentase Kategori**: Visualisasi *stacked bar* dan rincian persentase per kategori pengeluaran beserta input nominal berpemisah ribuan.
+- **Modal & Untung per Menu (`Keuangan → Modal`, `0013_menu_cost_and_profit.sql`)**: Pemilik/Admin dapat mengisi **Modal (Rp)** atau **Untung (Rp)** untuk setiap **menu satuan** (`untung = harga_jual - modal`), sementara menu kombinasi/paket dihitung otomatis dari modal komponen penyusunnya (`menu_stock_requirements`). Nota baru menyimpan *cost snapshot* per item (`unit_cost_snapshot`), sedangkan nota lama otomatis memakai modal menu saat ini sebagai perkiraan. Kasir dan Pelayan tidak pernah melihat data modal maupun untung.
 
 ### 7. Promo Diskon Berbasis Kuota & Jadwal (Tab Khusus Pemilik & Admin)
 - **Konfigurasi Promo (Tab `Promo` untuk Pemilik & Admin):**
   - Mendukung potongan **Nominal (`FIXED` Rp)** maupun **Persentase (`PERCENT` % + batas maksimal Rp)**, minimal belanja, rentang tanggal & jam (`start_at`–`end_at`), jadwal berulang per hari/jam (`promotion_schedules` untuk *Happy Hour*, *Sarapan Pagi*, *Jumat Berkah*), dan pembatasan saluran (`Khusus Regular` atau semua channel).
   - **Kuota Pelanggan Terbatas (`quota_limit > 0`, wajib diisi):** Setiap promo wajib memiliki batas kuota anggaran (mis. *"Promo 50 Pelanggan Pertama"*) yang dijaga secara atomik $O(1)$ (`used_count < quota_limit`) melalui tabel terpisah `applied_promotions` (kuota otomatis kembali jika promo dihapus atau nota dibatalkan/`VOIDED`, dengan histori tetap tersimpan sebagai `VOIDED`).
-- **Penerapan Kasir & Laporan:** Kasir menerapkan/menghapus promo pada nota `UNPAID` tepat sebelum menekan **Tandai Lunas**; rekap total diskon & pemakaian promo tampil di **Laporan Harian**.
+- **Penerapan Kasir, Batas Diskon & Minimal Pembayaran (`0012_payment_settings.sql`):** Kasir menerapkan/menghapus promo pada nota `UNPAID` tepat sebelum menekan **Tandai Lunas**; rekap total diskon & pemakaian promo/voucher tampil di **Laporan Harian**. Admin dapat mengatur **Minimal Bayar Tunai** dan **Minimal Bayar QRIS** (default `Rp 1` jika tidak diset). Promo atau voucher (tunggal maupun *stacked*) yang membuat sisa tagihan di bawah batas minimal tersebut otomatis ditolak, dan pembayaran Tunai/QRIS divalidasi sesuai minimal masing-masing cara bayar.
 - **Voucher Kunjungan Berikutnya (Tab `Promo → Voucher`, `0008_vouchers.sql`):**
   - **Pemberian saat Bayar (`PAID`):** Voucher diterbitkan (otomatis saat `Tandai Lunas` atau manual) berdasarkan syarat minimal subtotal & kuota pemberian tanpa memotong nota hari ini, lalu tercetak di bawah footer struk 58mm dalam format **Teks Biasa**, **QR Code** (`GS ( k`), atau **Barcode CODE128** (`GS k`), mendukung kode **Static** maupun **Dynamic** (`{RAND6}`, `{DATE}`, `{SEQ4}`).
   - **Penukaran & Pemindai Kamera:** Pada kunjungan berikutnya, Kasir memindai QR/Barcode voucher via kamera HP Android (`BarcodeDetector` + fallback foto/ketik manual) pada nota `UNPAID`; potongan otomatis diterapkan dan dapat digabung (*stack*) dengan Promo Diskon. Pembatalan nota (`VOIDED`) otomatis memulihkan voucher yang ditukar.
 
-### 8. Laporan Harian & Analitik Performa
-- **Laporan Harian**: Navigasi stepper tanggal (`<` / `>` / Hari Ini), rekap omzet lunas, belum bayar, void, pengeluaran, **Laba Bersih**, rekonsiliasi stok (awal/restock/terjual/selisih opname fisik), drill-down riwayat mutasi stok, serta **Export CSV**.
-- **Analitik Performa**: Filter rentang waktu (`Hari Ini`, `7 Hari`, `30 Hari`, `Bulan Ini`, `Custom`), proporsi saluran penjualan, grafik tren ganda (Pendapatan vs Pengeluaran), menu terlaris & terendah, variansi stok, jam sibuk, hari tersibuk, serta **interval pembuatan nota per user**.
+### 8. Laporan Harian, Analitik Performa & Email PDF Harian
+- **Laporan Harian**: Navigasi stepper tanggal (`<` / `>` / Hari Ini), rekap omzet lunas, belum bayar, void, pengeluaran, **Untung Penjualan** (`Omzet Lunas - Total Modal Menu`) yang dipisahkan dari **Arus Kas Bersih** (`Omzet Lunas - Pengeluaran Harian`), kolom **Modal & Untung** per menu, **Rekap Promo & Voucher** (terpisah dengan drill-down nota berdiskon), rekonsiliasi stok (awal/restock/terjual/selisih opname fisik), drill-down riwayat mutasi stok, tombol **Kirim Email Sekarang** (Pemilik & Admin), serta **Export CSV** (mencakup ringkasan **Total Diskon**, **Total Modal Menu**, **Untung Penjualan**, **Arus Kas Bersih**, tabel **Penjualan per Menu**, dan kolom **Diskon (Rp)** per nota).
+- **Laporan & Analisa Harian PDF via Email (`0014_daily_email_reports.sql`, Tab `Admin → Laporan Email`)**:
+  - Penjadwal otomatis in-process berbasis **jam WIB (`+07:00`)** (default **`23:30 WIB`**, dapat diaktifkan/diubah Admin) dengan proteksi anti-duplikat per hari dan *retry* terbatas untuk gangguan SMTP sementara.
+  - Kredensial SMTP disimpan aman hanya pada file environment server (`/etc/nota-digital.env`, tidak pernah masuk database), mendukung **STARTTLS (587)** dan **Implicit TLS (465)**, lengkap dengan pengaturan multi-penerima (maks. 10), tombol **Kirim Tes**, dan tabel riwayat pengiriman.
+  - Melampirkan **PDF A4** lengkap (Ringkasan Keuangan & Untung, Analisa Singkat vs kemarin & rata-rata 7 hari aktif, jam ramai WIB, top menu, peringatan modal/rugi `!!!`/selisih stok, serta tabel Channel, Menu & Untung, Promo Instan, Voucher, Pengeluaran, dan Rekonsiliasi Stok). Pada hari libur tanpa aktivitas/transaksi, tetap mengirim email pemberitahuan singkat tanpa lampiran PDF.
+- **Analitik Performa**: Filter rentang waktu (`Hari Ini`, `Mingguan`, `Bulan Ini`, `Pilih Rentang` maks. 3 bulan), kartu KPI **Untung Penjualan**, **Arus Kas Bersih**, dan **Total Diskon Diberikan** (Rp, jumlah nota lunas, % dari omzet sebelum diskon) beserta rincian terpisah **Promo Instan** vs **Voucher**, modal & untung pada **Menu Terlaris / Kurang Laris**, proporsi saluran penjualan, grafik tren ganda (Pendapatan vs Pengeluaran), variansi stok, jam sibuk, hari tersibuk, serta **interval pembuatan nota per user**.
 
 ---
 
@@ -88,7 +93,7 @@ Aplikasi web POS & kontrol stok harian untuk **Nasi Uduk 22 Kosambi - Mpok Indri
 ```text
 application/
 ├── backend/
-│   ├── migrations/              # Embedded SQLite migrations (0001..0010, LF-only)
+│   ├── migrations/              # Embedded SQLite migrations (0001..0014, LF-only)
 │   ├── src/
 │   │   ├── auth.rs              # Argon2id, session cookies, lockout, CLI unlock
 │   │   ├── db.rs                # SQLite WAL pool, schema & optional sample seeding
@@ -192,6 +197,13 @@ Ekstrak isi bundle (`/nota-digital-backend`, `/static`, `/nota-digital.service`)
 | `SESSION_TTL_HOURS` | `12` | Masa berlaku sesi login dalam jam |
 | `COOKIE_SECURE` | `false` | Set `true` saat berjalan di belakang HTTPS (Caddy) |
 | `SEED_SAMPLE_DATA` | `false` | Set `true` hanya untuk mengisi contoh menu & stok saat database kosong |
+| `SMTP_HOST` | *(kosong / nonaktif)* | Host server SMTP untuk laporan PDF harian (mis. `smtp.gmail.com`) |
+| `SMTP_PORT` | `587` | Port server SMTP (`587` untuk STARTTLS, `465` untuk Implicit TLS) |
+| `SMTP_TLS_MODE` | *otomatis dari port* | Mode enkripsi SMTP: `starttls` atau `implicit` |
+| `SMTP_USERNAME` | *(kosong)* | Akun SMTP pengirim (mis. alamat Gmail) |
+| `SMTP_PASSWORD` | *(kosong)* | Sandi SMTP / Gmail App Password 16 digit (hanya di `.env`) |
+| `SMTP_FROM` | *mengikuti `SMTP_USERNAME`* | Alamat email pengirim pada header `From` |
+| `SMTP_FROM_NAME` | `NotaDigital - Nasi Uduk 22 Kosambi` | Nama pengirim yang tampil di kotak masuk penerima |
 
 ### Membuka Kunci Akun Tanpa Restart Server (CLI)
 

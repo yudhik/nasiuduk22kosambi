@@ -385,6 +385,19 @@ export interface PromoUsageSummary {
   total_discount: number;
 }
 
+export interface VoucherUsageSummary {
+  campaign_name: string;
+  order_count: number;
+  total_discount: number;
+}
+
+export interface PaymentSettings {
+  min_cash_payment: number;
+  min_qris_payment: number;
+  updated_at: string;
+  updated_by_username: string;
+}
+
 export interface RevenueSummary {
   paid_total: number;
   paid_count: number;
@@ -400,6 +413,11 @@ export interface RevenueSummary {
   voided_count: number;
   total_portions_sold: number;
   total_discounts: number;
+  discounted_orders: number;
+  total_cost: number;
+  sales_profit: number;
+  unset_cost_qty: number;
+  unset_cost_menu_count: number;
   total_expenses: number;
   net_profit: number;
 }
@@ -421,6 +439,10 @@ export interface MenuSalesSummary {
   total_revenue: number;
   paid_revenue: number;
   unpaid_revenue: number;
+  paid_quantity: number;
+  paid_cost: number;
+  paid_profit: number;
+  has_unset_cost: boolean;
 }
 
 export interface StockReconciliationRow {
@@ -445,6 +467,7 @@ export interface DailyReportResponse {
   sales_by_channel: ChannelSalesSummary[];
   sales_by_menu: MenuSalesSummary[];
   promo_summary: PromoUsageSummary[];
+  voucher_summary: VoucherUsageSummary[];
   expenses: DailyExpense[];
   stock_reconciliation: StockReconciliationRow[];
 }
@@ -467,13 +490,22 @@ export interface StockMovement {
   created_at: string;
 }
 
-export type AnalyticsPreset = 'today' | '7d' | '30d' | 'month' | 'custom';
+export type AnalyticsPreset = 'today' | '7d' | 'month' | 'custom';
 
 export interface PerformanceAnalyticsResponse {
   from_date: string;
   to_date: string;
   summary: {
+    gross_revenue: number;
     total_revenue: number;
+    total_discounts: number;
+    discounted_orders: number;
+    promo_discount_total: number;
+    voucher_discount_total: number;
+    total_cost: number;
+    sales_profit: number;
+    unset_cost_qty: number;
+    unset_cost_menu_count: number;
     total_expenses: number;
     net_profit: number;
     total_orders: number;
@@ -488,6 +520,8 @@ export interface PerformanceAnalyticsResponse {
     business_date: string;
     store_status: string;
     revenue: number;
+    total_cost: number;
+    sales_profit: number;
     expenses: number;
     net_profit: number;
     order_count: number;
@@ -531,6 +565,8 @@ export interface PerformanceAnalyticsResponse {
     min_interval_seconds: number | null;
     max_interval_seconds: number | null;
   }>;
+  promo_summary: PromoUsageSummary[];
+  voucher_summary: VoucherUsageSummary[];
 }
 
 export type UserRole = 'admin' | 'owner' | 'cashier' | 'waiter';
@@ -603,4 +639,98 @@ export interface AuthEventLog {
   detail: string;
   ip_address: string;
   created_at: string;
+}
+
+export interface SingleMenuCostItem {
+  menu_item_id: number;
+  name: string;
+  category: string;
+  price: number;
+  is_active: number;
+  cost_price: number | null;
+  unit_profit: number | null;
+}
+
+export interface ComboMenuCostItem {
+  menu_item_id: number;
+  name: string;
+  category: string;
+  price: number;
+  is_active: number;
+  computed_cost_price: number | null;
+  computed_profit: number | null;
+  missing_components: string[];
+}
+
+export interface MenuCostSummaryCounts {
+  total_single_active: number;
+  configured_single_active: number;
+  unset_single_active: number;
+}
+
+export interface MenuCostsResponse {
+  single_menus: SingleMenuCostItem[];
+  combo_menus: ComboMenuCostItem[];
+  summary: MenuCostSummaryCounts;
+}
+
+export interface SmtpStatusInfo {
+  configured: boolean;
+  status: 'CONFIGURED' | 'UNCONFIGURED' | 'INVALID' | string;
+  message: string;
+  host: string | null;
+  port: number | null;
+  tls_mode: string | null;
+  from_address: string | null;
+}
+
+export interface EmailReportLogItem {
+  id: number;
+  business_date: string;
+  trigger_type: 'SCHEDULED' | 'MANUAL' | 'TEST' | string;
+  status: 'PENDING' | 'SENT' | 'FAILED' | string;
+  is_zero_activity: boolean;
+  recipients: string[];
+  recipient_count: number;
+  subject: string;
+  pdf_bytes: number;
+  attempt_count: number;
+  next_retry_at: string | null;
+  error_message: string;
+  triggered_by_username: string;
+  started_at: string;
+  completed_at: string | null;
+}
+
+export interface EmailReportSettingsResponse {
+  enabled: boolean;
+  send_time_wib: string;
+  recipients: string[];
+  min_schedule_date: string | null;
+  next_scheduled_run_wib: string | null;
+  updated_at: string;
+  updated_by_username: string;
+  smtp: SmtpStatusInfo;
+  last_log: EmailReportLogItem | null;
+}
+
+export interface UpdateEmailReportSettingsPayload {
+  enabled: boolean;
+  send_time_wib: string;
+  recipients: string[];
+}
+
+export interface DailyEmailStatusResponse {
+  can_send: boolean;
+  smtp_configured: boolean;
+  recipient_count: number;
+  enabled: boolean;
+  send_time_wib: string;
+  last_sent_at: string | null;
+  reason: string | null;
+}
+
+export interface SendDailyEmailResponse {
+  log: EmailReportLogItem;
+  message: string;
 }

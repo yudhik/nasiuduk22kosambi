@@ -8,6 +8,7 @@ import {
   Download,
   History,
   Lock,
+  Mail,
   QrCode,
   RefreshCw,
   RotateCcw,
@@ -19,6 +20,7 @@ import { BottomSheet } from '../components/BottomSheet';
 import type { ToastMessage } from '../components/ToastContainer';
 import type {
   AnalyticsPreset,
+  DailyEmailStatusResponse,
   DailyExpense,
   DailyReportResponse,
   OrderDetail,
@@ -140,6 +142,8 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
   const [savingOpname, setSavingOpname] = useState(false);
   const [opnameError, setOpnameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [emailStatus, setEmailStatus] = useState<DailyEmailStatusResponse | null>(null);
+  const [sendingEmail, setSendingEmail] = useState(false);
   const dailyReqSeq = useRef(0);
 
   // === Performance Analytics State ===
@@ -196,6 +200,45 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
       }
     }
   }, [date]);
+
+  const loadEmailStatus = useCallback(async () => {
+    try {
+      const status = await api.getDailyEmailStatus();
+      setEmailStatus(status);
+    } catch {
+      setEmailStatus(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadEmailStatus();
+  }, [loadEmailStatus]);
+
+  const handleSendDailyEmail = async () => {
+    if (!emailStatus?.can_send || sendingEmail) return;
+    if (
+      report?.store_status === 'OPEN' &&
+      !window.confirm(
+        'Toko pada tanggal ini masih berstatus BUKA. Tetap kirim laporan sementara melalui email sekarang?'
+      )
+    ) {
+      return;
+    }
+    try {
+      setSendingEmail(true);
+      const res = await api.sendDailyReportEmail(date);
+      onToast('Email Laporan Terkirim', res.message, 'success');
+      void loadEmailStatus();
+    } catch (err) {
+      onToast(
+        'Gagal Mengirim Email',
+        err instanceof Error ? err.message : 'Terjadi kesalahan saat mengirim email laporan.',
+        'error'
+      );
+    } finally {
+      setSendingEmail(false);
+    }
+  };
 
   const loadAnalytics = useCallback(async () => {
     const seq = ++analyticsReqSeq.current;
@@ -397,6 +440,19 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
               <Download className="h-4 w-4" />
               <span>Export CSV</span>
             </a>
+            <button
+              type="button"
+              onClick={() => void handleSendDailyEmail()}
+              disabled={!emailStatus?.can_send || sendingEmail}
+              title={
+                emailStatus?.reason ??
+                'Kirim laporan PDF & analisa harian tanggal ini ke email penerima'
+              }
+              className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-brand-orange px-3.5 text-xs font-bold text-white shadow-sm transition hover:bg-brand-orange-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <Mail className="h-4 w-4" />
+              <span>{sendingEmail ? 'Mengirim...' : 'Kirim Email Sekarang'}</span>
+            </button>
           </div>
         )}
       </div>
@@ -498,7 +554,7 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                   const paidOrders = dailyOrders.filter((o) => o.status === 'PAID');
                   setDrilldown({
                     kind: 'net_profit',
-                    title: 'Detail Laba Bersih',
+                    title: 'Detail Arus Kas Bersih',
                     subtitle: `${report.business_date} • Lunas ${formatRupiah(report.revenue.paid_total)} − Biaya ${formatRupiah(report.revenue.total_expenses)}`,
                     paidTotal: report.revenue.paid_total,
                     expensesTotal: report.revenue.total_expenses,
@@ -510,7 +566,7 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                 className="group rounded-2xl border border-brand-orange/40 bg-brand-cream-deep/60 p-4 text-left shadow-sm transition hover:border-brand-orange hover:shadow-md active:scale-[0.99]"
               >
                 <div className="flex items-center justify-between gap-1">
-                  <p className="text-xs font-bold text-brand-brown">Laba Bersih</p>
+                  <p className="text-xs font-bold text-brand-brown">Arus Kas Bersih</p>
                   <ChevronRight className="h-3.5 w-3.5 text-brand-brown/60 transition group-hover:translate-x-0.5" />
                 </div>
                 <p
@@ -527,6 +583,28 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                     : ''}
                 </p>
               </button>
+
+              <div className="rounded-2xl border border-emerald-200 bg-emerald-50/40 p-4 shadow-sm">
+                <p className="text-xs font-bold text-emerald-900">Untung Penjualan</p>
+                <p
+                  className={`mt-1 text-lg font-extrabold sm:text-xl ${
+                    report.revenue.sales_profit >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                  }`}
+                >
+                  {formatRupiah(report.revenue.sales_profit)}
+                </p>
+                <p className="mt-0.5 text-[11px] text-brand-brown/75">
+                  Modal {formatRupiah(report.revenue.total_cost)}
+                  {report.revenue.paid_total > 0
+                    ? ` • Margin ${((report.revenue.sales_profit / report.revenue.paid_total) * 100).toFixed(1)}%`
+                    : ''}
+                </p>
+                {report.revenue.unset_cost_qty > 0 && (
+                  <p className="mt-1 text-[11px] font-semibold text-amber-800">
+                    Ada {report.revenue.unset_cost_qty} porsi ({report.revenue.unset_cost_menu_count} menu) yang modalnya belum diisi
+                  </p>
+                )}
+              </div>
 
               <button
                 type="button"
@@ -697,32 +775,137 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
               </div>
             </div>
 
-            {/* Promo Usage Summary (shown when discounts were applied today) */}
-            {report.promo_summary.length > 0 && (
+            {/* Promo & Voucher Usage Summary */}
+            {(report.revenue.total_discounts > 0 ||
+              report.promo_summary.length > 0 ||
+              report.voucher_summary.length > 0) && (
               <div className="rounded-2xl border border-emerald-200 bg-white p-4 shadow-sm">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-extrabold text-brand-brown">
-                    Rekap Promo &amp; Diskon ({report.business_date})
-                  </h3>
-                  <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-extrabold text-emerald-800">
-                    Total -{formatRupiah(report.revenue.total_discounts)}
-                  </span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-extrabold text-brand-brown">
+                      Rekap Promo &amp; Voucher ({report.business_date})
+                    </h3>
+                    <p className="text-[11px] text-brand-brown/65">
+                      Klik untuk lihat daftar nota yang mendapat potongan
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const discounted = dailyOrders.filter(
+                        (o) => o.status === 'PAID' && o.discount_amount > 0
+                      );
+                      setDrilldown({
+                        kind: 'orders',
+                        title: 'Daftar Nota Dapat Diskon',
+                        subtitle: `${report.business_date} • ${discounted.length} nota • Total potongan ${formatRupiah(report.revenue.total_discounts)}`,
+                        orders: discounted,
+                        emptyText: 'Tidak ada nota lunas yang mendapat diskon pada tanggal ini.',
+                      });
+                    }}
+                    className="inline-flex min-h-[36px] items-center gap-1 rounded-full bg-emerald-100 px-3 py-1.5 text-xs font-extrabold text-emerald-800 transition hover:bg-emerald-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+                  >
+                    <span>
+                      Total -{formatRupiah(report.revenue.total_discounts)} ({report.revenue.discounted_orders} nota)
+                    </span>
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
                 </div>
-                <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                  {report.promo_summary.map((pm) => (
-                    <div
-                      key={pm.promo_name}
-                      className="flex items-center justify-between rounded-xl border border-emerald-200/70 bg-emerald-50/40 px-3 py-2 text-xs"
-                    >
-                      <div>
-                        <p className="font-bold text-brand-brown">{pm.promo_name}</p>
-                        <p className="text-[11px] text-brand-brown/65">{pm.order_count} nota lunas</p>
+
+                <div className="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-2">
+                  {/* Promo Instan */}
+                  <div className="rounded-xl border border-emerald-100 bg-emerald-50/30 p-3">
+                    <p className="mb-2 text-xs font-extrabold text-brand-brown">Promo Instan</p>
+                    {report.promo_summary.length === 0 ? (
+                      <p className="text-xs text-brand-brown/75">Tidak ada promo dipakai hari ini.</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {report.promo_summary.map((pm) => (
+                          <button
+                            key={pm.promo_name}
+                            type="button"
+                            onClick={() => {
+                              const matched = dailyOrders.filter(
+                                (o) =>
+                                  o.status === 'PAID' &&
+                                  o.applied_promotions.some(
+                                    (ap) =>
+                                      ap.status === 'APPLIED' &&
+                                      ap.promo_name_snapshot === pm.promo_name
+                                  )
+                              );
+                              setDrilldown({
+                                kind: 'orders',
+                                title: `Nota Promo: ${pm.promo_name}`,
+                                subtitle: `${report.business_date} • ${pm.order_count} nota lunas • -${formatRupiah(pm.total_discount)}`,
+                                orders: matched,
+                                emptyText: 'Tidak ada nota lunas untuk promo ini.',
+                              });
+                            }}
+                            className="flex min-h-[44px] w-full items-center justify-between rounded-xl border border-emerald-200/80 bg-white px-3 py-2.5 text-left text-xs transition hover:border-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+                          >
+                            <div>
+                              <p className="font-bold text-brand-brown">{pm.promo_name}</p>
+                              <p className="text-[11px] text-brand-brown/65">
+                                {pm.order_count} nota lunas
+                              </p>
+                            </div>
+                            <span className="inline-flex items-center gap-1 font-extrabold text-emerald-700 tabular-nums">
+                              -{formatRupiah(pm.total_discount)}
+                              <ChevronRight className="h-3.5 w-3.5 text-emerald-600/70" />
+                            </span>
+                          </button>
+                        ))}
                       </div>
-                      <span className="font-extrabold text-emerald-700">
-                        -{formatRupiah(pm.total_discount)}
-                      </span>
-                    </div>
-                  ))}
+                    )}
+                  </div>
+
+                  {/* Voucher */}
+                  <div className="rounded-xl border border-sky-100 bg-sky-50/30 p-3">
+                    <p className="mb-2 text-xs font-extrabold text-brand-brown">Voucher</p>
+                    {report.voucher_summary.length === 0 ? (
+                      <p className="text-xs text-brand-brown/75">Tidak ada voucher ditukar hari ini.</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {report.voucher_summary.map((vc) => (
+                          <button
+                            key={vc.campaign_name}
+                            type="button"
+                            onClick={() => {
+                              const matched = dailyOrders.filter(
+                                (o) =>
+                                  o.status === 'PAID' &&
+                                  o.applied_vouchers.some(
+                                    (av) =>
+                                      av.status === 'APPLIED' &&
+                                      av.campaign_name_snapshot === vc.campaign_name
+                                  )
+                              );
+                              setDrilldown({
+                                kind: 'orders',
+                                title: `Nota Voucher: ${vc.campaign_name}`,
+                                subtitle: `${report.business_date} • ${vc.order_count} nota lunas • -${formatRupiah(vc.total_discount)}`,
+                                orders: matched,
+                                emptyText: 'Tidak ada nota lunas untuk voucher ini.',
+                              });
+                            }}
+                            className="flex min-h-[44px] w-full items-center justify-between rounded-xl border border-sky-200/80 bg-white px-3 py-2.5 text-left text-xs transition hover:border-sky-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+                          >
+                            <div>
+                              <p className="font-bold text-brand-brown">{vc.campaign_name}</p>
+                              <p className="text-[11px] text-brand-brown/65">
+                                {vc.order_count} nota lunas
+                              </p>
+                            </div>
+                            <span className="inline-flex items-center gap-1 font-extrabold text-sky-700 tabular-nums">
+                              -{formatRupiah(vc.total_discount)}
+                              <ChevronRight className="h-3.5 w-3.5 text-sky-600/70" />
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
             )}
@@ -1083,6 +1266,8 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                         <th className="px-3 py-2">Menu</th>
                         <th className="px-3 py-2 text-right">Terjual</th>
                         <th className="px-3 py-2 text-right">Omzet Total</th>
+                        <th className="px-3 py-2 text-right">Modal (Lunas)</th>
+                        <th className="px-3 py-2 text-right">Untung (Lunas)</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-brand-amber-soft/40">
@@ -1129,12 +1314,38 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                                 <ChevronRight className="h-3.5 w-3.5 text-brand-orange/70" />
                               </span>
                             </td>
+                            <td className="px-3 py-2.5 text-right font-semibold text-brand-brown/80">
+                              {formatRupiah(m.paid_cost)}
+                              {m.has_unset_cost && (
+                                <span className="ml-1 text-[10px] font-bold text-amber-700" title="Sebagian/seluruh modal belum diisi">
+                                  *
+                                </span>
+                              )}
+                            </td>
+                            <td
+                              className={`px-3 py-2.5 text-right font-extrabold ${
+                                m.paid_profit >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                              }`}
+                              title={m.paid_profit < 0 ? 'Harga jual lebih rendah dari modal' : undefined}
+                            >
+                              {m.paid_profit < 0 ? `!!! ${formatRupiah(m.paid_profit)}` : formatRupiah(m.paid_profit)}
+                            </td>
                           </tr>
                         );
                       })}
                     </tbody>
                   </table>
                 </div>
+                {(report.revenue.total_discounts > 0 || report.revenue.unset_cost_qty > 0) && (
+                  <p className="mt-2 text-[11px] text-brand-brown/65">
+                    {report.revenue.total_discounts > 0
+                      ? 'Catatan: Untung per menu dihitung sebelum diskon promo/voucher di tingkat nota. '
+                      : ''}
+                    {report.revenue.unset_cost_qty > 0
+                      ? 'Tanda (*) berarti ada porsi lunas yang modalnya belum diisi.'
+                      : ''}
+                  </p>
+                )}
               </div>
             )}
 
@@ -1193,16 +1404,15 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
       {/* ==================== TAB 2: PERFORMANCE ANALYTICS ==================== */}
       {tab === 'analytics' && (
         <div className="space-y-4">
-          {/* Date Range Filter Bar (Hari Ini, 7 Hari, 30 Hari, Bulan Ini, Custom) */}
+          {/* Date Range Filter Bar (Hari Ini, Mingguan, Bulan Ini, Pilih Rentang) */}
           <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-brand-amber-soft bg-white p-3.5 shadow-sm">
             <div className="flex flex-wrap gap-1.5">
               {(
                 [
                   { key: 'today', label: 'Hari Ini' },
-                  { key: '7d', label: '7 Hari' },
-                  { key: '30d', label: '30 Hari' },
+                  { key: '7d', label: 'Mingguan' },
                   { key: 'month', label: 'Bulan Ini' },
-                  { key: 'custom', label: 'Custom' },
+                  { key: 'custom', label: 'Pilih Rentang' },
                 ] as Array<{ key: AnalyticsPreset; label: string }>
               ).map((p) => (
                 <button
@@ -1235,6 +1445,7 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                   onChange={(e) => setCustomTo(e.target.value)}
                   className="h-9 rounded-xl border border-brand-amber-soft px-2.5 text-xs font-bold text-brand-brown"
                 />
+                <span className="text-[11px] font-medium text-brand-brown/65">Maks. 3 bulan</span>
               </div>
             )}
           </div>
@@ -1266,11 +1477,23 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                 </h2>
 
                 {/* KPI Overview */}
-                <div className="grid grid-cols-2 gap-3 tabular-nums lg:grid-cols-6">
+                <div className="grid grid-cols-2 gap-3 tabular-nums sm:grid-cols-3 lg:grid-cols-4">
                   <div className="rounded-2xl border border-emerald-200 bg-white p-3.5 shadow-sm">
                     <p className="text-[11px] font-semibold text-brand-brown/75">Total Pendapatan</p>
                     <p className="mt-1 text-base font-extrabold text-emerald-700">
                       {formatRupiah(analytics.summary.total_revenue)}
+                    </p>
+                  </div>
+                  <div className="rounded-2xl border border-amber-200 bg-amber-50/40 p-3.5 shadow-sm">
+                    <p className="text-[11px] font-semibold text-brand-brown/75">Total Diskon Diberikan</p>
+                    <p className="mt-1 text-base font-extrabold text-amber-800">
+                      {formatRupiah(analytics.summary.total_discounts)}
+                    </p>
+                    <p className="mt-0.5 text-xs text-brand-brown/75">
+                      {analytics.summary.discounted_orders} nota lunas
+                      {analytics.summary.gross_revenue > 0
+                        ? ` (${((analytics.summary.total_discounts / analytics.summary.gross_revenue) * 100).toFixed(1)}% dari omzet sebelum diskon)`
+                        : ''}
                     </p>
                   </div>
                   <div className="rounded-2xl border border-rose-200 bg-white p-3.5 shadow-sm">
@@ -1279,8 +1502,29 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                       {formatRupiah(analytics.summary.total_expenses)}
                     </p>
                   </div>
+                  <div className="rounded-2xl border border-emerald-200 bg-emerald-50/40 p-3.5 shadow-sm">
+                    <p className="text-[11px] font-bold text-emerald-900">Untung Penjualan</p>
+                    <p
+                      className={`mt-1 text-base font-extrabold ${
+                        analytics.summary.sales_profit >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                      }`}
+                    >
+                      {formatRupiah(analytics.summary.sales_profit)}
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-brand-brown/75">
+                      Modal {formatRupiah(analytics.summary.total_cost)}
+                      {analytics.summary.total_revenue > 0
+                        ? ` (${((analytics.summary.sales_profit / analytics.summary.total_revenue) * 100).toFixed(1)}%)`
+                        : ''}
+                    </p>
+                    {analytics.summary.unset_cost_qty > 0 && (
+                      <p className="mt-0.5 text-[11px] font-semibold text-amber-800">
+                        {analytics.summary.unset_cost_qty} porsi ({analytics.summary.unset_cost_menu_count} menu) belum diisi modalnya
+                      </p>
+                    )}
+                  </div>
                   <div className="rounded-2xl border border-brand-orange/40 bg-brand-cream-deep/70 p-3.5 shadow-sm">
-                    <p className="text-[11px] font-bold text-brand-brown">Laba Bersih</p>
+                    <p className="text-[11px] font-bold text-brand-brown">Arus Kas Bersih</p>
                     <p className="mt-1 text-base font-extrabold text-brand-brown">
                       {formatRupiah(analytics.summary.net_profit)}
                     </p>
@@ -1303,6 +1547,94 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                       {analytics.summary.closed_days_count} / {analytics.summary.active_days_count}
                     </p>
                   </div>
+                </div>
+
+                {/* Promo & Voucher Breakdown */}
+                <div className="rounded-2xl border border-brand-amber-soft bg-white p-4 shadow-sm">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-extrabold text-brand-brown">
+                        Rincian Diskon (Promo Instan &amp; Voucher)
+                      </h3>
+                      <p className="text-[11px] text-brand-brown/65">
+                        Hanya menghitung nota yang sudah lunas
+                      </p>
+                    </div>
+                    <span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-extrabold text-amber-900 tabular-nums">
+                      Total: {formatRupiah(analytics.summary.total_discounts)}
+                    </span>
+                  </div>
+                  {analytics.summary.total_discounts === 0 &&
+                  analytics.promo_summary.length === 0 &&
+                  analytics.voucher_summary.length === 0 ? (
+                    <p className="text-xs text-brand-brown/70">
+                      Belum ada diskon dari promo maupun voucher pada rentang tanggal ini.
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-3 lg:grid-cols-2 tabular-nums">
+                      <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/30 p-3">
+                        <div className="mb-2 flex items-center justify-between gap-2">
+                          <span className="text-xs font-extrabold text-brand-brown">Promo Instan</span>
+                          <span className="text-xs font-extrabold text-emerald-700">
+                            {formatRupiah(analytics.summary.promo_discount_total)}
+                          </span>
+                        </div>
+                        {analytics.promo_summary.length === 0 ? (
+                          <p className="text-[11px] text-brand-brown/60">Tidak ada promo dipakai.</p>
+                        ) : (
+                          <div className="divide-y divide-emerald-200/60 text-xs">
+                            {analytics.promo_summary.map((pm) => (
+                              <div
+                                key={pm.promo_name}
+                                className="flex items-center justify-between gap-2 py-1.5"
+                              >
+                                <span className="font-semibold text-brand-brown">
+                                  {pm.promo_name}{' '}
+                                  <span className="font-normal text-brand-brown/65">
+                                    ({pm.order_count} nota)
+                                  </span>
+                                </span>
+                                <span className="font-bold text-emerald-700">
+                                  -{formatRupiah(pm.total_discount)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="rounded-xl border border-sky-200/80 bg-sky-50/30 p-3">
+                        <div className="mb-2 flex items-center justify-between gap-2">
+                          <span className="text-xs font-extrabold text-brand-brown">Voucher</span>
+                          <span className="text-xs font-extrabold text-sky-700">
+                            {formatRupiah(analytics.summary.voucher_discount_total)}
+                          </span>
+                        </div>
+                        {analytics.voucher_summary.length === 0 ? (
+                          <p className="text-[11px] text-brand-brown/60">Tidak ada voucher ditukar.</p>
+                        ) : (
+                          <div className="divide-y divide-sky-200/60 text-xs">
+                            {analytics.voucher_summary.map((vc) => (
+                              <div
+                                key={vc.campaign_name}
+                                className="flex items-center justify-between gap-2 py-1.5"
+                              >
+                                <span className="font-semibold text-brand-brown">
+                                  {vc.campaign_name}{' '}
+                                  <span className="font-normal text-brand-brown/65">
+                                    ({vc.order_count} nota)
+                                  </span>
+                                </span>
+                                <span className="font-bold text-sky-700">
+                                  -{formatRupiah(vc.total_discount)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* Channel Breakdown */}
@@ -1495,14 +1827,28 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                     ) : (
                       <div className="divide-y divide-brand-amber-soft/40 text-xs tabular-nums">
                         {analytics.top_menus.map((m, i) => (
-                          <div key={m.menu_name} className="flex items-center justify-between gap-2 py-2">
-                            <span className="font-bold text-brand-brown">
-                              {i + 1}. {m.menu_name}
-                            </span>
-                            <span className="shrink-0 font-semibold text-brand-orange">
-                              {m.quantity_sold} porsi • {formatRupiah(m.total_revenue)}
-                            </span>
-                          </div>
+                                <div key={m.menu_name} className="flex items-center justify-between gap-2 py-2">
+                                  <div className="min-w-0">
+                                    <p className="truncate font-bold text-brand-brown">
+                                      {i + 1}. {m.menu_name}
+                                    </p>
+                                    <p className="text-[11px] text-brand-brown/70">
+                                      Modal {formatRupiah(m.paid_cost)}
+                                      {m.has_unset_cost ? ' *' : ''} • Untung{' '}
+                                      <span
+                                        title={m.paid_profit < 0 ? 'Harga jual lebih rendah dari modal' : undefined}
+                                        className={`font-bold ${
+                                          m.paid_profit >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                                        }`}
+                                      >
+                                        {m.paid_profit < 0 ? `!!! ${formatRupiah(m.paid_profit)}` : formatRupiah(m.paid_profit)}
+                                      </span>
+                                    </p>
+                                  </div>
+                                  <span className="shrink-0 font-semibold text-brand-orange">
+                                    {m.quantity_sold} porsi • {formatRupiah(m.total_revenue)}
+                                  </span>
+                                </div>
                         ))}
                       </div>
                     )}
@@ -1518,7 +1864,21 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                       <div className="divide-y divide-brand-amber-soft/40 text-xs tabular-nums">
                         {analytics.bottom_menus.map((m) => (
                           <div key={m.menu_name} className="flex items-center justify-between gap-2 py-2">
-                            <span className="font-bold text-brand-brown">{m.menu_name}</span>
+                            <div className="min-w-0">
+                              <p className="truncate font-bold text-brand-brown">{m.menu_name}</p>
+                              <p className="text-[11px] text-brand-brown/70">
+                                Modal {formatRupiah(m.paid_cost)}
+                                {m.has_unset_cost ? ' *' : ''} • Untung{' '}
+                                <span
+                                  title={m.paid_profit < 0 ? 'Harga jual lebih rendah dari modal' : undefined}
+                                  className={`font-bold ${
+                                    m.paid_profit >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                                  }`}
+                                >
+                                  {m.paid_profit < 0 ? `!!! ${formatRupiah(m.paid_profit)}` : formatRupiah(m.paid_profit)}
+                                </span>
+                              </p>
+                            </div>
                             <span className="shrink-0 font-semibold text-brand-brown/75">
                               {m.quantity_sold} porsi • {formatRupiah(m.total_revenue)}
                             </span>
@@ -1750,7 +2110,7 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                 </p>
               </div>
               <div>
-                <p className="text-[10px] font-bold text-brand-brown">Laba Bersih</p>
+                <p className="text-[10px] font-bold text-brand-brown">Arus Kas Bersih</p>
                 <p
                   className={`mt-0.5 font-extrabold ${
                     drilldown.netProfit >= 0 ? 'text-brand-brown' : 'text-rose-700'

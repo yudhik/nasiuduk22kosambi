@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Pencil, Plus, RefreshCw, Tags, Trash2, Wallet } from 'lucide-react';
+import { Coins, Pencil, Plus, RefreshCw, Tags, Trash2, Wallet } from 'lucide-react';
 import { api } from '../api/client';
 import { BottomSheet } from '../components/BottomSheet';
+import { MenuCostsSection } from '../components/MenuCostsSection';
 import type { ToastMessage } from '../components/ToastContainer';
 import type { DailyExpense, ExpenseCategory, StoreStatusResponse } from '../types';
 import {
@@ -27,6 +28,7 @@ const CATEGORY_BAR_COLORS = [
 ];
 
 export function ExpensesPage({ storeStatus, onToast }: ExpensesPageProps) {
+  const [financeTab, setFinanceTab] = useState<'expenses' | 'costs'>('expenses');
   const [date, setDate] = useState(todayLocalDate);
   const [expenses, setExpenses] = useState<DailyExpense[]>([]);
   const [categories, setCategories] = useState<ExpenseCategory[]>([]);
@@ -252,53 +254,95 @@ export function ExpensesPage({ storeStatus, onToast }: ExpensesPageProps) {
 
   return (
     <div className="space-y-4">
-      {/* Header & Date Filter */}
+      {/* Stationary Left-Anchored Top Sub-Tab Switcher (matches Laporan Harian | Analitik Performa) */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div className="flex items-center gap-2">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand-orange/15 text-brand-orange">
-            <Wallet className="h-5 w-5" />
-          </div>
-          <div>
-            <h1 className="text-base font-extrabold text-brand-brown sm:text-lg">
-              Pengeluaran Toko
-            </h1>
-            <p className="text-xs text-brand-brown/70">
-              Catat &amp; pantau seluruh biaya terkait toko kapan saja (bebas status buka/tutup)
-            </p>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
+        <div
+          role="tablist"
+          aria-label="Sub-menu Keuangan"
+          className="inline-flex rounded-xl border border-brand-amber-soft bg-white p-1"
+        >
           <button
             type="button"
-            onClick={() => {
-              setCatError(null);
-              setRenamingCatId(null);
-              setCatSheetOpen(true);
-            }}
-            className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-brand-amber-soft bg-white px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream-deep"
+            role="tab"
+            aria-selected={financeTab === 'expenses'}
+            onClick={() => setFinanceTab('expenses')}
+            className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-bold transition ${
+              financeTab === 'expenses'
+                ? 'bg-brand-orange-dark text-white'
+                : 'text-brand-brown/80 hover:bg-brand-cream'
+            }`}
           >
-            <Tags className="h-4 w-4 text-brand-orange" />
-            <span>Kelola Kategori</span>
+            <Wallet className="h-3.5 w-3.5" />
+            <span>Pengeluaran</span>
           </button>
-          <input
-            type="date"
-            aria-label="Filter tanggal pengeluaran"
-            value={date}
-            onChange={(e) => setDate(e.target.value)}
-            className="h-10 rounded-xl border border-brand-amber-soft bg-white px-3 text-xs font-bold tabular-nums text-brand-brown focus:border-brand-orange focus:outline-none"
-          />
           <button
             type="button"
-            onClick={() => void loadExpenses()}
-            className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-brand-amber-soft bg-white px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream-deep"
-            title="Muat ulang"
-            aria-label="Muat ulang pengeluaran"
+            role="tab"
+            aria-selected={financeTab === 'costs'}
+            onClick={() => setFinanceTab('costs')}
+            className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-bold transition ${
+              financeTab === 'costs'
+                ? 'bg-brand-orange-dark text-white'
+                : 'text-brand-brown/80 hover:bg-brand-cream'
+            }`}
           >
-            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+            <Coins className="h-3.5 w-3.5" />
+            <span>Modal</span>
           </button>
         </div>
       </div>
+
+      {financeTab === 'costs' ? (
+        <MenuCostsSection onToast={onToast} />
+      ) : (
+        <>
+          {/* Pengeluaran Toko Toolbar Card (symmetric with MenuCostsSection toolbar) */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-brand-amber-soft bg-white p-4 shadow-sm">
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-orange/15 text-brand-orange">
+                <Wallet className="h-5 w-5" />
+              </div>
+              <div>
+                <h1 className="text-base font-extrabold text-brand-brown sm:text-lg">
+                  Pengeluaran Toko
+                </h1>
+                <p className="text-xs text-brand-brown/70">
+                  Catat &amp; pantau seluruh biaya terkait toko kapan saja (bebas status buka/tutup)
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setCatError(null);
+                  setRenamingCatId(null);
+                  setCatSheetOpen(true);
+                }}
+                className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-brand-amber-soft bg-white px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream-deep"
+              >
+                <Tags className="h-4 w-4 text-brand-orange" />
+                <span>Kelola Kategori</span>
+              </button>
+              <input
+                type="date"
+                aria-label="Filter tanggal pengeluaran"
+                value={date}
+                onChange={(e) => setDate(e.target.value)}
+                className="h-9 rounded-xl border border-brand-amber-soft bg-white px-3 text-xs font-bold tabular-nums text-brand-brown focus:border-brand-orange focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => void loadExpenses()}
+                className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-brand-amber-soft bg-white px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream-deep"
+                title="Muat ulang"
+                aria-label="Muat ulang pengeluaran"
+              >
+                <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
+          </div>
 
       {error && (
         <div
@@ -721,6 +765,8 @@ export function ExpensesPage({ storeStatus, onToast }: ExpensesPageProps) {
           </div>
         </div>
       </BottomSheet>
+        </>
+      )}
     </div>
   );
 }

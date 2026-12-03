@@ -126,7 +126,10 @@ fn validate_rendered_code(display_format: &str, code: &str, is_dynamic: bool) ->
     Ok(())
 }
 
-pub(crate) fn compute_discount(
+pub(crate) const DISCOUNT_LIMIT_EXCEEDED_MSG: &str =
+    "Total diskon melanggar ketentuan, promo atau voucher tersebut tidak dapat digunakan";
+
+pub(crate) fn compute_raw_discount(
     subtotal: i64,
     discount_type: &str,
     discount_value: i64,
@@ -141,7 +144,7 @@ pub(crate) fn compute_discount(
     } else {
         discount_value
     };
-    raw.clamp(0, subtotal.max(0))
+    raw.max(0)
 }
 
 struct ValidatedCampaign {
@@ -429,11 +432,12 @@ pub(crate) async fn load_order_detail_tx(
         .bind(order_id)
         .fetch_one(&mut **tx)
         .await?;
-    let items: Vec<OrderItemDetail> =
-        sqlx::query_as("SELECT * FROM order_items WHERE order_id = ? ORDER BY id ASC")
-            .bind(order_id)
-            .fetch_all(&mut **tx)
-            .await?;
+    let items: Vec<OrderItemDetail> = sqlx::query_as(
+        "SELECT id, order_id, menu_item_id, menu_name_snapshot, unit_price_snapshot, quantity, subtotal, item_note FROM order_items WHERE order_id = ? ORDER BY id ASC",
+    )
+    .bind(order_id)
+    .fetch_all(&mut **tx)
+    .await?;
     let applied_promos: Vec<AppliedPromotionDetail> = sqlx::query_as(
         "SELECT * FROM applied_promotions WHERE order_id = ? AND status = 'APPLIED' ORDER BY id ASC",
     )
@@ -1353,6 +1357,26 @@ pub async fn apply_order_voucher(
         )));
     }
 
+    let raw_discount = compute_raw_discount(
+        order.subtotal_amount,
+        &campaign.discount_type,
+        campaign.discount_value,
+        campaign.max_discount,
+    );
+    let (existing_promo_discount,): (i64,) = sqlx::query_as(
+        "SELECT COALESCE(SUM(discount_amount), 0) FROM applied_promotions WHERE order_id = ? AND status = 'APPLIED'",
+    )
+    .bind(order.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let (min_cash, min_qris) = crate::handlers::admin::get_payment_settings_tx(&mut tx).await?;
+    let min_payable = min_cash.min(min_qris).max(1);
+    let combined_discount = existing_promo_discount.saturating_add(raw_discount);
+    if order.subtotal_amount.saturating_sub(combined_discount) < min_payable {
+        return Err(AppError::Validation(DISCOUNT_LIMIT_EXCEEDED_MSG.into()));
+    }
+    let discount_amount = raw_discount;
+
     // Atomic claims
     if let Some(ref iv) = issued_voucher_opt {
         let iv_claim = sqlx::query(
@@ -1381,13 +1405,6 @@ pub async fn apply_order_voucher(
             campaign.name, campaign.redeemed_count, campaign.redeem_quota_limit
         )));
     }
-
-    let discount_amount = compute_discount(
-        order.subtotal_amount,
-        &campaign.discount_type,
-        campaign.discount_value,
-        campaign.max_discount,
-    );
 
     sqlx::query(
         r#"

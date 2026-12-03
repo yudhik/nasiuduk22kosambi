@@ -14,8 +14,9 @@ use crate::{
     db::{begin_write_tx, now_iso},
     error::{AppError, AppResult},
     models::{
-        AdminUserSummary, AuthEventLog, CreateUserRequest, ReceiptSettings, ResetPasswordRequest,
-        UpdateReceiptSettingsRequest, UpdateUserRequest, UserRow, UserSessionLog,
+        AdminUserSummary, AuthEventLog, CreateUserRequest, PaymentSettings, ReceiptSettings,
+        ResetPasswordRequest, UpdatePaymentSettingsRequest, UpdateReceiptSettingsRequest,
+        UpdateUserRequest, UserRow, UserSessionLog,
     },
     AppState,
 };
@@ -671,6 +672,101 @@ pub async fn update_receipt_settings(
         review_enabled,
         review_text,
         review_url,
+        updated_at: now,
+        updated_by_username: auth.username,
+    }))
+}
+
+pub(crate) async fn get_payment_settings_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> AppResult<(i64, i64)> {
+    let row: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT min_cash_payment, min_qris_payment FROM payment_settings WHERE id = 1",
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(match row {
+        Some((cash, qris)) => (cash.max(1), qris.max(1)),
+        None => (1, 1),
+    })
+}
+
+pub async fn get_payment_settings(
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> AppResult<Json<PaymentSettings>> {
+    let row: Option<PaymentSettings> = sqlx::query_as(
+        "SELECT min_cash_payment, min_qris_payment, updated_at, updated_by_username FROM payment_settings WHERE id = 1",
+    )
+    .fetch_optional(&state.pool)
+    .await?;
+
+    let mut settings = row.unwrap_or(PaymentSettings {
+        min_cash_payment: 1,
+        min_qris_payment: 1,
+        updated_at: String::new(),
+        updated_by_username: String::new(),
+    });
+    settings.min_cash_payment = settings.min_cash_payment.max(1);
+    settings.min_qris_payment = settings.min_qris_payment.max(1);
+    if auth.role != Role::Admin {
+        settings.updated_by_username.clear();
+    }
+    Ok(Json(settings))
+}
+
+pub async fn update_payment_settings(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<UpdatePaymentSettingsRequest>,
+) -> AppResult<Json<PaymentSettings>> {
+    auth.require_roles(&[Role::Admin])?;
+
+    let min_cash = req.min_cash_payment.unwrap_or(1);
+    let min_qris = req.min_qris_payment.unwrap_or(1);
+
+    if !(1..=100_000_000).contains(&min_cash) {
+        return Err(AppError::Validation(
+            "Minimal bayar Tunai harus antara Rp 1 sampai Rp 100.000.000.".into(),
+        ));
+    }
+    if !(1..=100_000_000).contains(&min_qris) {
+        return Err(AppError::Validation(
+            "Minimal bayar QRIS harus antara Rp 1 sampai Rp 100.000.000.".into(),
+        ));
+    }
+
+    let now = now_iso();
+    let mut tx = begin_write_tx(&state.pool).await?;
+    sqlx::query(
+        r#"
+        INSERT INTO payment_settings (id, min_cash_payment, min_qris_payment, updated_at, updated_by_username)
+        VALUES (1, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            min_cash_payment = excluded.min_cash_payment,
+            min_qris_payment = excluded.min_qris_payment,
+            updated_at = excluded.updated_at,
+            updated_by_username = excluded.updated_by_username
+        "#,
+    )
+    .bind(min_cash)
+    .bind(min_qris)
+    .bind(&now)
+    .bind(&auth.username)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    tracing::info!(
+        actor = %auth.username,
+        min_cash_payment = min_cash,
+        min_qris_payment = min_qris,
+        "payment settings updated"
+    );
+
+    Ok(Json(PaymentSettings {
+        min_cash_payment: min_cash,
+        min_qris_payment: min_qris,
         updated_at: now,
         updated_by_username: auth.username,
     }))

@@ -32,6 +32,7 @@ import type {
   MenuItem,
   OrderDetail,
   OrderStatus,
+  PaymentSettings,
   PayOrderPayload,
   Promotion,
   ReceiptSettings,
@@ -90,6 +91,7 @@ export function CashierOrdersPage({
 
   // Payment method modal (Cash / QRIS)
   const [payTarget, setPayTarget] = useState<OrderDetail | null>(null);
+  const [paymentSettings, setPaymentSettings] = useState<PaymentSettings | null>(null);
 
   // Post-payment print-or-skip prompt
   const [printPromptOrder, setPrintPromptOrder] = useState<OrderDetail | null>(null);
@@ -128,16 +130,18 @@ export function CashierOrdersPage({
     try {
       setLoading(true);
       setError(null);
-      const [orderData, channelData, promoData, menuData] = await Promise.all([
+      const [orderData, channelData, promoData, menuData, payCfg] = await Promise.all([
         api.listOrders(date, 'ALL'),
         api.listChannels(false),
         api.listPromotions(true).catch(() => [] as Promotion[]),
         api.listMenus(false).catch(() => [] as MenuItem[]),
+        api.getPaymentSettings().catch(() => null),
       ]);
       setOrders(orderData);
       setChannels(channelData);
       setActivePromos(promoData);
       setMenus(menuData);
+      setPaymentSettings(payCfg);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memuat daftar nota');
     } finally {
@@ -1251,6 +1255,7 @@ export function CashierOrdersPage({
 
       <PayOrderModal
         order={payTarget}
+        paymentSettings={paymentSettings}
         submitting={payTarget !== null && busyId === payTarget.id}
         onClose={() => setPayTarget(null)}
         onConfirm={handlePay}
