@@ -480,6 +480,36 @@ export const api = {
   getCsvExportUrl: (date: string) =>
     `/api/reports/daily/export.csv?date=${encodeURIComponent(date)}`,
 
+  getDailyEmailStatus: () =>
+    request<import('../types').DailyEmailStatusResponse>('/api/reports/daily/email-status'),
+
+  sendDailyReportEmail: (business_date?: string) =>
+    request<import('../types').SendDailyEmailResponse>('/api/reports/daily/send-email', {
+      method: 'POST',
+      body: JSON.stringify({ business_date }),
+    }),
+
+  adminGetEmailReportSettings: () =>
+    request<import('../types').EmailReportSettingsResponse>('/api/admin/email-report-settings'),
+
+  adminUpdateEmailReportSettings: (
+    payload: import('../types').UpdateEmailReportSettingsPayload
+  ) =>
+    request<import('../types').EmailReportSettingsResponse>('/api/admin/email-report-settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  adminSendTestEmail: () =>
+    request<import('../types').SendDailyEmailResponse>('/api/admin/email-report-settings/test', {
+      method: 'POST',
+    }),
+
+  adminListEmailReportLogs: (limit = 30) =>
+    request<import('../types').EmailReportLogItem[]>(
+      `/api/admin/email-report-logs?limit=${encodeURIComponent(String(limit))}`
+    ),
+
   getPerformanceAnalytics: (preset: AnalyticsPreset, from?: string, to?: string) => {
     const params = new URLSearchParams({ preset });
     if (preset === 'custom' && from && to) {

@@ -8,6 +8,7 @@ import {
   Download,
   History,
   Lock,
+  Mail,
   QrCode,
   RefreshCw,
   RotateCcw,
@@ -19,6 +20,7 @@ import { BottomSheet } from '../components/BottomSheet';
 import type { ToastMessage } from '../components/ToastContainer';
 import type {
   AnalyticsPreset,
+  DailyEmailStatusResponse,
   DailyExpense,
   DailyReportResponse,
   OrderDetail,
@@ -140,6 +142,8 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
   const [savingOpname, setSavingOpname] = useState(false);
   const [opnameError, setOpnameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [emailStatus, setEmailStatus] = useState<DailyEmailStatusResponse | null>(null);
+  const [sendingEmail, setSendingEmail] = useState(false);
   const dailyReqSeq = useRef(0);
 
   // === Performance Analytics State ===
@@ -196,6 +200,45 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
       }
     }
   }, [date]);
+
+  const loadEmailStatus = useCallback(async () => {
+    try {
+      const status = await api.getDailyEmailStatus();
+      setEmailStatus(status);
+    } catch {
+      setEmailStatus(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadEmailStatus();
+  }, [loadEmailStatus]);
+
+  const handleSendDailyEmail = async () => {
+    if (!emailStatus?.can_send || sendingEmail) return;
+    if (
+      report?.store_status === 'OPEN' &&
+      !window.confirm(
+        'Toko pada tanggal ini masih berstatus BUKA. Tetap kirim laporan sementara melalui email sekarang?'
+      )
+    ) {
+      return;
+    }
+    try {
+      setSendingEmail(true);
+      const res = await api.sendDailyReportEmail(date);
+      onToast('Email Laporan Terkirim', res.message, 'success');
+      void loadEmailStatus();
+    } catch (err) {
+      onToast(
+        'Gagal Mengirim Email',
+        err instanceof Error ? err.message : 'Terjadi kesalahan saat mengirim email laporan.',
+        'error'
+      );
+    } finally {
+      setSendingEmail(false);
+    }
+  };
 
   const loadAnalytics = useCallback(async () => {
     const seq = ++analyticsReqSeq.current;
@@ -397,6 +440,19 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
               <Download className="h-4 w-4" />
               <span>Export CSV</span>
             </a>
+            <button
+              type="button"
+              onClick={() => void handleSendDailyEmail()}
+              disabled={!emailStatus?.can_send || sendingEmail}
+              title={
+                emailStatus?.reason ??
+                'Kirim laporan PDF & analisa harian tanggal ini ke email penerima'
+              }
+              className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-brand-orange px-3.5 text-xs font-bold text-white shadow-sm transition hover:bg-brand-orange-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <Mail className="h-4 w-4" />
+              <span>{sendingEmail ? 'Mengirim...' : 'Kirim Email Sekarang'}</span>
+            </button>
           </div>
         )}
       </div>

@@ -1156,3 +1156,77 @@ pub struct MenuCostsResponse {
 pub struct UpdateMenuCostRequest {
     pub cost_price: Option<i64>,
 }
+
+// ===== Daily Email PDF Reports =====
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmtpStatusInfo {
+    pub configured: bool,
+    pub status: String, // "CONFIGURED" | "UNCONFIGURED" | "INVALID"
+    pub message: String,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub tls_mode: Option<String>,
+    pub from_address: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailReportLogItem {
+    pub id: i64,
+    pub business_date: String,
+    pub trigger_type: String,
+    pub status: String,
+    pub is_zero_activity: bool,
+    pub recipients: Vec<String>,
+    pub recipient_count: i64,
+    pub subject: String,
+    pub pdf_bytes: i64,
+    pub attempt_count: i64,
+    pub next_retry_at: Option<String>,
+    pub error_message: String,
+    pub triggered_by_username: String,
+    pub started_at: String,
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailReportSettingsResponse {
+    pub enabled: bool,
+    pub send_time_wib: String,
+    pub recipients: Vec<String>,
+    pub min_schedule_date: Option<String>,
+    pub next_scheduled_run_wib: Option<String>,
+    pub updated_at: String,
+    pub updated_by_username: String,
+    pub smtp: SmtpStatusInfo,
+    pub last_log: Option<EmailReportLogItem>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateEmailReportSettingsRequest {
+    pub enabled: bool,
+    pub send_time_wib: String,
+    pub recipients: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyEmailStatusResponse {
+    pub can_send: bool,
+    pub smtp_configured: bool,
+    pub recipient_count: i64,
+    pub enabled: bool,
+    pub send_time_wib: String,
+    pub last_sent_at: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SendDailyEmailRequest {
+    pub business_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendDailyEmailResponse {
+    pub log: EmailReportLogItem,
+    pub message: String,
+}

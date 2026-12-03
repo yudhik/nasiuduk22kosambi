@@ -8,6 +8,7 @@ use nota_digital_backend::{
     auth::{prune_old_auth_records, sync_env_admin, unlock_user_by_username, AuthConfig},
     build_router,
     db::{init_pool, init_pool_existing_only},
+    email_report::{prune_old_email_report_logs, spawn_daily_email_scheduler, SmtpConfigState},
     AppState, APP_GIT_SHA, APP_VERSION,
 };
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -131,7 +132,7 @@ async fn main() {
         .await
         .expect("Gagal menyinkronkan akun admin dari environment variable");
 
-    // Periodic background cleanup for expired sessions & aged auth audit logs (90-day retention)
+    // Periodic background cleanup for expired sessions, auth audit logs, and aged email logs
     let cleanup_pool = pool.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
@@ -140,10 +141,35 @@ async fn main() {
             if let Err(err) = prune_old_auth_records(&cleanup_pool).await {
                 tracing::warn!(error = %err, "failed to prune old auth records");
             }
+            if let Err(err) = prune_old_email_report_logs(&cleanup_pool).await {
+                tracing::warn!(error = %err, "failed to prune old email report logs");
+            }
         }
     });
 
-    let state = AppState::new(pool.clone(), auth_config.clone()).with_backup_dir(backup_dir.clone());
+    let state = AppState::new(pool.clone(), auth_config.clone())
+        .with_backup_dir(backup_dir.clone())
+        .with_smtp_from_env();
+
+    match &state.smtp_state {
+        SmtpConfigState::Configured(cfg) => {
+            tracing::info!(
+                host = %cfg.host,
+                port = cfg.port,
+                tls_mode = cfg.tls_mode.as_str(),
+                "SMTP laporan harian terkonfigurasi"
+            );
+        }
+        SmtpConfigState::Unconfigured => {
+            tracing::info!("SMTP laporan harian belum dikonfigurasi pada env");
+        }
+        SmtpConfigState::Invalid(reason) => {
+            tracing::warn!(reason = %reason, "Konfigurasi SMTP laporan harian tidak valid");
+        }
+    }
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let scheduler_handle = spawn_daily_email_scheduler(state.clone(), shutdown_rx);
     let app = build_router(state, Some(static_dir.clone()));
 
     let addr = SocketAddr::new(host, port);
@@ -172,6 +198,9 @@ async fn main() {
     .with_graceful_shutdown(shutdown_signal())
     .await
     .expect("Server berhenti dengan error");
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(35), scheduler_handle).await;
 
     tracing::info!("Server berhenti dengan bersih, menutup koneksi database...");
     pool.close().await;

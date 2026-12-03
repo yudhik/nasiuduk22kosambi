@@ -67,7 +67,7 @@ struct SlimOrderAnalyticsRow {
     created_at: String,
 }
 
-async fn build_daily_report_in_tx(
+pub(crate) async fn build_daily_report_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     business_date: &str,
 ) -> AppResult<DailyReportResponse> {

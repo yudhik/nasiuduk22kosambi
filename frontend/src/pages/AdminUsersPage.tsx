@@ -8,6 +8,7 @@ import {
   History,
   KeyRound,
   Lock,
+  Mail,
   Plus,
   Receipt,
   RefreshCw,
@@ -18,6 +19,7 @@ import {
   Users,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { AdminEmailReportSection } from '../components/AdminEmailReportSection';
 import { BottomSheet } from '../components/BottomSheet';
 import {
   STORE_NAME,
@@ -41,7 +43,7 @@ interface AdminUsersPageProps {
   onReceiptSettingsUpdated: (settings: ReceiptSettings) => void;
 }
 
-type AdminSection = 'users' | 'sessions' | 'events' | 'receipt' | 'payment';
+type AdminSection = 'users' | 'sessions' | 'events' | 'receipt' | 'payment' | 'email';
 
 const ROLE_OPTIONS: Array<{ value: UserRole; label: string; desc: string }> = [
   { value: 'waiter', label: 'Pelayan', desc: 'Hanya akses Catat Nota' },
@@ -472,7 +474,7 @@ export function AdminUsersPage({
 
       {/* Sub-Section Tabs + User Filter */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div className="inline-flex rounded-xl border border-slate-200 bg-white p-1">
+        <div className="inline-flex flex-wrap gap-1 rounded-xl border border-slate-200 bg-white p-1">
           <button
             type="button"
             onClick={() => setSection('users')}
@@ -532,6 +534,18 @@ export function AdminUsersPage({
           >
             <Banknote className="h-3.5 w-3.5" />
             <span>Minimal Pembayaran</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSection('email')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange ${
+              section === 'email'
+                ? 'bg-brand-orange text-white'
+                : 'text-brand-brown/75 hover:bg-brand-cream'
+            }`}
+          >
+            <Mail className="h-3.5 w-3.5" />
+            <span>Laporan Email</span>
           </button>
         </div>
 
@@ -1089,6 +1103,11 @@ export function AdminUsersPage({
             </button>
           </div>
         </form>
+      )}
+
+      {/* SECTION: DAILY EMAIL PDF REPORT SETTINGS & LOGS */}
+      {section === 'email' && (
+        <AdminEmailReportSection onError={setError} onNotice={setNotice} />
       )}
 
       {/* CREATE USER MODAL */}
