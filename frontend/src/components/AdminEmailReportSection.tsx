@@ -8,12 +8,15 @@ import {
   Plus,
   RefreshCw,
   Save,
+  Search,
   Send,
   Server,
   Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { PaginationBar } from './PaginationBar';
 import type { EmailReportLogItem, EmailReportSettingsResponse } from '../types';
 import { formatDateTimeSeconds } from '../utils/format';
 
@@ -88,6 +91,13 @@ export function AdminEmailReportSection({
 
   const [settings, setSettings] = useState<EmailReportSettingsResponse | null>(null);
   const [logs, setLogs] = useState<EmailReportLogItem[]>([]);
+  const [logsTotal, setLogsTotal] = useState(0);
+  const [logsTotalPages, setLogsTotalPages] = useState(1);
+  const [logsPage, setLogsPage] = useState(1);
+  const [logsStatus, setLogsStatus] = useState('');
+  const [logsTrigger, setLogsTrigger] = useState('');
+  const [logsQuery, setLogsQuery] = useState('');
+  const [loadingLogs, setLoadingLogs] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -101,12 +111,8 @@ export function AdminEmailReportSection({
   const loadData = useCallback(async () => {
     try {
       setLoading(true);
-      const [cfg, logList] = await Promise.all([
-        api.adminGetEmailReportSettings(),
-        api.adminListEmailReportLogs(30),
-      ]);
+      const cfg = await api.adminGetEmailReportSettings();
       setSettings(cfg);
-      setLogs(logList);
       setEnabled(cfg.enabled);
       setSendTimeWib(cfg.send_time_wib || '23:30');
       setRecipients(cfg.recipients);
@@ -118,9 +124,47 @@ export function AdminEmailReportSection({
     }
   }, [onError]);
 
+  const loadLogs = useCallback(
+    async (signal?: AbortSignal) => {
+      try {
+        setLoadingLogs(true);
+        const res = await api.adminListEmailReportLogs(
+          {
+            status: logsStatus || undefined,
+            triggerType: logsTrigger || undefined,
+            q: logsQuery || undefined,
+            page: logsPage,
+            limit: 20,
+          },
+          signal
+        );
+        setLogs(res.items);
+        setLogsTotal(res.total);
+        setLogsTotalPages(res.total_pages);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        onError(err instanceof Error ? err.message : 'Gagal memuat riwayat email');
+      } finally {
+        if (!signal?.aborted) setLoadingLogs(false);
+      }
+    },
+    [logsStatus, logsTrigger, logsQuery, logsPage, onError]
+  );
+
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => {
+      void loadLogs(ctrl.signal);
+    }, logsQuery ? 250 : 0);
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [loadLogs, logsQuery]);
 
   const isDirty = useMemo(() => {
     if (!settings) return false;
@@ -189,8 +233,7 @@ export function AdminEmailReportSection({
         ? ` Jadwal kirim berikutnya: ${updated.next_scheduled_run_wib}.`
         : '';
       onNotice(`Pengaturan laporan email harian berhasil disimpan.${nextMsg}`);
-      const refreshedLogs = await api.adminListEmailReportLogs(30);
-      setLogs(refreshedLogs);
+      void loadLogs();
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Gagal menyimpan pengaturan laporan email');
     } finally {
@@ -205,15 +248,10 @@ export function AdminEmailReportSection({
       setTesting(true);
       const res = await api.adminSendTestEmail();
       onNotice(res.message);
-      await loadData();
+      await Promise.all([loadData(), loadLogs()]);
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Gagal mengirim email tes');
-      try {
-        const refreshedLogs = await api.adminListEmailReportLogs(30);
-        setLogs(refreshedLogs);
-      } catch {
-        // ignore log refresh failure after send error
-      }
+      void loadLogs();
     } finally {
       setTesting(false);
     }
@@ -511,31 +549,107 @@ SMTP_FROM=emailanda@gmail.com`}
       </form>
 
       {/* 3. Recent Email Delivery Logs */}
-      <div className="rounded-2xl border border-brand-amber-soft bg-white p-4 shadow-sm sm:p-5">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+      <div className="overflow-hidden rounded-2xl border border-brand-amber-soft bg-white shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-brand-amber-soft/70 px-4 py-3.5 sm:px-5">
           <div className="flex items-center gap-2">
             <FileText className="h-4 w-4 text-brand-brown" />
             <h3 className="text-sm font-extrabold text-brand-brown">
-              Riwayat Pengiriman Email ({logs.length} terbaru)
+              Riwayat Pengiriman Email (<span className="tabular-nums">{logsTotal}</span>)
             </h3>
           </div>
           <button
             type="button"
-            onClick={() => void loadData()}
-            disabled={loading}
+            onClick={() => void loadLogs()}
+            disabled={loadingLogs}
             className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-brand-amber-soft bg-white px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange disabled:opacity-50"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`h-3.5 w-3.5 ${loadingLogs ? 'animate-spin' : ''}`} />
             <span>Muat Ulang</span>
           </button>
         </div>
 
+        <div className="flex flex-wrap items-center gap-2 border-b border-brand-amber-soft/60 bg-brand-cream/40 px-4 py-2.5 sm:px-5">
+          <div className="relative min-w-[200px] flex-1">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-brand-brown/50" />
+            <input
+              type="text"
+              aria-label="Cari riwayat pengiriman email"
+              value={logsQuery}
+              onChange={(e) => {
+                setLogsQuery(e.target.value);
+                setLogsPage(1);
+              }}
+              placeholder="Cari tanggal, penerima, subjek, atau error..."
+              className="h-10 w-full rounded-xl border border-brand-amber-soft bg-white pl-9 pr-8 text-xs text-brand-brown placeholder:text-brand-brown/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+            />
+            {logsQuery && (
+              <button
+                type="button"
+                aria-label="Hapus pencarian riwayat email"
+                onClick={() => {
+                  setLogsQuery('');
+                  setLogsPage(1);
+                }}
+                className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1 text-brand-brown/50 hover:bg-brand-cream hover:text-brand-brown"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+          <select
+            aria-label="Filter status email"
+            value={logsStatus}
+            onChange={(e) => {
+              setLogsStatus(e.target.value);
+              setLogsPage(1);
+            }}
+            className="h-10 rounded-xl border border-brand-amber-soft bg-white px-3 text-xs font-semibold text-brand-brown focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+          >
+            <option value="">Semua Status</option>
+            <option value="SENT">Terkirim</option>
+            <option value="FAILED">Gagal</option>
+            <option value="PENDING">Pending</option>
+          </select>
+          <select
+            aria-label="Filter jenis pemicu email"
+            value={logsTrigger}
+            onChange={(e) => {
+              setLogsTrigger(e.target.value);
+              setLogsPage(1);
+            }}
+            className="h-10 rounded-xl border border-brand-amber-soft bg-white px-3 text-xs font-semibold text-brand-brown focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+          >
+            <option value="">Semua Jenis</option>
+            <option value="SCHEDULED">Otomatis</option>
+            <option value="MANUAL">Manual</option>
+            <option value="TEST">Tes</option>
+          </select>
+        </div>
+
         {logs.length === 0 ? (
-          <p className="rounded-xl border border-dashed border-brand-amber-soft bg-brand-cream/30 px-4 py-6 text-center text-xs text-brand-brown/70">
-            Belum ada riwayat pengiriman email laporan.
-          </p>
+          <div className="px-4 py-8 text-center text-xs text-brand-brown/75">
+            {logsQuery || logsStatus || logsTrigger ? (
+              <div className="flex flex-col items-center gap-2">
+                <span>Tidak ada riwayat email yang cocok dengan filter saat ini.</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLogsQuery('');
+                    setLogsStatus('');
+                    setLogsTrigger('');
+                    setLogsPage(1);
+                  }}
+                  className="inline-flex h-8 items-center rounded-lg border border-brand-amber-soft bg-white px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream"
+                >
+                  Reset Filter
+                </button>
+              </div>
+            ) : (
+              'Belum ada riwayat pengiriman email laporan.'
+            )}
+          </div>
         ) : (
-          <div className="overflow-x-auto">
+          <div className={`overflow-x-auto px-4 py-2 transition-opacity duration-150 sm:px-5 ${loadingLogs ? 'opacity-60' : ''}`}>
             <table className="w-full min-w-[680px] text-left text-xs">
               <thead>
                 <tr className="border-b border-brand-amber-soft/80 text-[11px] font-extrabold uppercase tracking-wide text-brand-brown/65">
@@ -604,6 +718,14 @@ SMTP_FROM=emailanda@gmail.com`}
             </table>
           </div>
         )}
+        <PaginationBar
+          page={logsPage}
+          totalPages={logsTotalPages}
+          total={logsTotal}
+          limit={20}
+          loading={loadingLogs}
+          onPageChange={setLogsPage}
+        />
       </div>
     </div>
   );
