@@ -15,6 +15,7 @@ import {
   Printer,
   QrCode,
   RefreshCw,
+  Search,
   Store,
   Tag,
   Ticket,
@@ -83,6 +84,7 @@ export function CashierOrdersPage({
   const [date, setDate] = useState(todayLocalDate);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('UNPAID');
   const [channelFilter, setChannelFilter] = useState<number | 'ALL'>('ALL');
+  const [orderSearch, setOrderSearch] = useState('');
   const [channels, setChannels] = useState<SalesChannel[]>([]);
   const [orders, setOrders] = useState<OrderDetail[]>([]);
   const [loading, setLoading] = useState(true);
@@ -208,12 +210,28 @@ export function CashierOrdersPage({
   }, [orders]);
 
   const visibleOrders = useMemo(() => {
+    const q = orderSearch.trim().toLowerCase();
     return orders.filter((o) => {
       if (statusFilter !== 'ALL' && o.status !== statusFilter) return false;
       if (channelFilter !== 'ALL' && o.channel_id !== channelFilter) return false;
+      if (q) {
+        const hitHeader =
+          o.order_number.toLowerCase().includes(q) ||
+          o.customer_label.toLowerCase().includes(q) ||
+          o.notes.toLowerCase().includes(q) ||
+          o.waiter_name.toLowerCase().includes(q) ||
+          o.channel_name.toLowerCase().includes(q) ||
+          (o.void_reason ?? '').toLowerCase().includes(q);
+        const hitItem = o.items.some(
+          (it) =>
+            it.menu_name_snapshot.toLowerCase().includes(q) ||
+            it.item_note.toLowerCase().includes(q)
+        );
+        if (!hitHeader && !hitItem) return false;
+      }
       return true;
     });
-  }, [orders, statusFilter, channelFilter]);
+  }, [orders, statusFilter, channelFilter, orderSearch]);
 
   const handleModeChange = (mode: PrinterMode) => {
     setPrinterMode(mode);
@@ -586,8 +604,30 @@ export function CashierOrdersPage({
         </div>
       </div>
 
-      {/* Status & Channel Filter Pills */}
+      {/* Status & Channel Filter Pills + Order Search */}
       <div className="space-y-2">
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-brand-brown/45" />
+          <input
+            type="text"
+            aria-label="Cari nota di kasir"
+            value={orderSearch}
+            onChange={(e) => setOrderSearch(e.target.value)}
+            placeholder="Cari nota: nama pelanggan, meja, catatan, no. nota, atau menu..."
+            className="h-10 w-full rounded-xl border border-brand-amber-soft bg-white pl-10 pr-9 text-xs text-brand-brown placeholder:text-brand-brown/50 focus:border-brand-orange focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange sm:text-sm"
+          />
+          {orderSearch && (
+            <button
+              type="button"
+              aria-label="Hapus pencarian nota"
+              onClick={() => setOrderSearch('')}
+              className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-brand-brown/50 hover:bg-brand-cream hover:text-brand-brown"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+
         <div
           role="group"
           aria-label="Filter status nota"
@@ -667,8 +707,37 @@ export function CashierOrdersPage({
           Memuat daftar nota...
         </div>
       ) : visibleOrders.length === 0 ? (
-        <div className="rounded-2xl border border-brand-amber-soft bg-white p-10 text-center text-sm text-brand-brown/60">
-          Tidak ada nota untuk filter yang dipilih.
+        <div className="rounded-2xl border border-brand-amber-soft bg-white p-8 text-center text-sm text-brand-brown/75">
+          <p>
+            {orderSearch.trim()
+              ? `Tidak ada nota pada status ini yang cocok dengan "${orderSearch}".`
+              : 'Tidak ada nota untuk filter yang dipilih.'}
+          </p>
+          {(orderSearch.trim() !== '' || channelFilter !== 'ALL' || statusFilter !== 'ALL') && (
+            <div className="mt-3 flex flex-wrap justify-center gap-2">
+              {(orderSearch.trim() !== '' || channelFilter !== 'ALL') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOrderSearch('');
+                    setChannelFilter('ALL');
+                  }}
+                  className="inline-flex h-9 items-center rounded-xl border border-brand-amber-soft bg-brand-cream px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream-deep"
+                >
+                  Reset Pencarian
+                </button>
+              )}
+              {statusFilter !== 'ALL' && orderSearch.trim() !== '' && (
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter('ALL')}
+                  className="inline-flex h-9 items-center rounded-xl bg-brand-orange px-3 text-xs font-bold text-white hover:bg-brand-orange-dark"
+                >
+                  Cari di Semua Status ({counts.all})
+                </button>
+              )}
+            </div>
+          )}
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
