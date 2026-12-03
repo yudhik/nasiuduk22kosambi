@@ -3,13 +3,13 @@ use axum::{
     http::{HeaderMap, StatusCode},
     Json,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
 use crate::{
     auth::{
         extract_client_ip, hash_password_async, is_timestamp_in_future, is_user_currently_locked,
-        unlock_user_by_username, AuthUser, Role,
+        unlock_user_by_username, AuthUser, Role, AUTH_CLEANUP_INTERVAL_HOURS,
     },
     db::{begin_write_tx, now_iso},
     error::{AppError, AppResult},
@@ -448,6 +448,25 @@ pub async fn list_auth_events(
     };
 
     Ok(Json(rows))
+}
+
+#[derive(Debug, Serialize)]
+pub struct AuthRetentionPolicy {
+    pub session_retention_days: i64,
+    pub auth_events_retention_days: i64,
+    pub cleanup_interval_hours: i64,
+}
+
+pub async fn get_auth_retention(
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> AppResult<Json<AuthRetentionPolicy>> {
+    auth.require_roles(&[Role::Admin])?;
+    Ok(Json(AuthRetentionPolicy {
+        session_retention_days: state.auth_config.session_retention_days,
+        auth_events_retention_days: state.auth_config.auth_events_retention_days,
+        cleanup_interval_hours: AUTH_CLEANUP_INTERVAL_HOURS,
+    }))
 }
 
 const DEFAULT_RECEIPT_HEADER: &str = "Nasi Uduk 22 Kosambi - Mpok Indri";

@@ -173,6 +173,10 @@ pub fn build_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/admin/sessions", get(handlers::admin::list_sessions))
         .route("/admin/auth-events", get(handlers::admin::list_auth_events))
         .route(
+            "/admin/auth-retention",
+            get(handlers::admin::get_auth_retention),
+        )
+        .route(
             "/admin/receipt-settings",
             put(handlers::admin::update_receipt_settings),
         )

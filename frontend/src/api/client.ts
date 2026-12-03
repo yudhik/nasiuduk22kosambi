@@ -2,6 +2,7 @@ import type {
   AdminUser,
   AnalyticsPreset,
   AuthEventLog,
+  AuthRetentionPolicy,
   AuthUser,
   CreateMenuPayload,
   CreateOrderPayload,
@@ -154,6 +155,8 @@ export const api = {
     if (userId) params.set('user_id', String(userId));
     return request<AuthEventLog[]>(`/api/admin/auth-events?${params.toString()}`);
   },
+
+  adminGetAuthRetention: () => request<AuthRetentionPolicy>('/api/admin/auth-retention'),
 
   // Receipt Header / Footer Settings
   getReceiptSettings: () => request<ReceiptSettings>('/api/receipt-settings'),
