@@ -17,6 +17,7 @@ import {
   Tag,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { BottomSheet } from '../components/BottomSheet';
@@ -83,6 +84,8 @@ export function MenuStockPage({
   const [search, setSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('Semua');
   const [showInactiveMenus, setShowInactiveMenus] = useState(false);
+  const [stockSearch, setStockSearch] = useState('');
+  const [stockLevelFilter, setStockLevelFilter] = useState<'all' | 'low' | 'empty'>('all');
   const [showInactiveStocks, setShowInactiveStocks] = useState(false);
 
   // Open Store modal
@@ -187,6 +190,30 @@ export function MenuStockPage({
     () => (showInactiveStocks ? stocks : activeStocks),
     [stocks, activeStocks, showInactiveStocks]
   );
+
+  const stockCounts = useMemo(() => {
+    let low = 0;
+    let empty = 0;
+    for (const s of visibleStocks) {
+      if (s.current_stock <= 0) empty += 1;
+      else if (s.current_stock <= 5) low += 1;
+    }
+    return { all: visibleStocks.length, low, empty };
+  }, [visibleStocks]);
+
+  const filteredStocks = useMemo(() => {
+    const q = stockSearch.trim().toLowerCase();
+    return visibleStocks.filter((s) => {
+      if (stockLevelFilter === 'empty' && s.current_stock > 0) return false;
+      if (stockLevelFilter === 'low' && (s.current_stock <= 0 || s.current_stock > 5)) {
+        return false;
+      }
+      if (q && !s.name.toLowerCase().includes(q) && !s.unit.toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
+  }, [visibleStocks, stockSearch, stockLevelFilter]);
 
   const activeMenusCount = useMemo(() => menus.filter((m) => m.is_active === 1).length, [menus]);
   const inactiveMenusCount = useMemo(
@@ -950,25 +977,90 @@ export function MenuStockPage({
       {/* SECTION 2: STOCK ITEMS */}
       {section === 'stocks' && (
         <div className="space-y-3">
-          {inactiveStocksCount > 0 && (
-            <div className="flex justify-end">
-              <button
-                type="button"
-                onClick={() => setShowInactiveStocks((v) => !v)}
-                className={`h-9 rounded-xl px-3 text-xs font-bold ${
-                  showInactiveStocks
-                    ? 'bg-stone-700 text-white'
-                    : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
-                }`}
-              >
-                {showInactiveStocks
-                  ? `Sembunyikan Stok Arsip (${inactiveStocksCount})`
-                  : `Tampilkan Stok Arsip (${inactiveStocksCount})`}
-              </button>
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+            <div className="relative flex-1">
+              <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-brand-brown/45" />
+              <input
+                type="text"
+                aria-label="Cari item stok harian"
+                value={stockSearch}
+                onChange={(e) => setStockSearch(e.target.value)}
+                placeholder="Cari nama stok atau satuan..."
+                className="h-10 w-full rounded-xl border border-brand-amber-soft bg-white pl-10 pr-9 text-sm text-brand-brown placeholder:text-brand-brown/50 focus:border-brand-orange focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+              />
+              {stockSearch && (
+                <button
+                  type="button"
+                  aria-label="Hapus pencarian stok"
+                  onClick={() => setStockSearch('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-brand-brown/50 hover:bg-brand-cream hover:text-brand-brown"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              )}
             </div>
-          )}
+            <div className="no-scrollbar flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5 sm:pb-0">
+              {(
+                [
+                  { key: 'all', label: `Semua (${stockCounts.all})` },
+                  { key: 'low', label: `Menipis ≤5 (${stockCounts.low})` },
+                  { key: 'empty', label: `Habis (${stockCounts.empty})` },
+                ] as const
+              ).map((pill) => (
+                <button
+                  key={pill.key}
+                  type="button"
+                  aria-pressed={stockLevelFilter === pill.key}
+                  onClick={() => setStockLevelFilter(pill.key)}
+                  className={`h-10 shrink-0 rounded-xl px-3.5 text-xs font-bold tabular-nums transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange ${
+                    stockLevelFilter === pill.key
+                      ? 'bg-brand-brown text-brand-cream'
+                      : 'bg-white text-brand-brown/80 ring-1 ring-brand-amber-soft hover:bg-brand-cream-deep'
+                  }`}
+                >
+                  {pill.label}
+                </button>
+              ))}
+              {inactiveStocksCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowInactiveStocks((v) => !v)}
+                  className={`h-10 shrink-0 rounded-xl px-3 text-xs font-bold ${
+                    showInactiveStocks
+                      ? 'bg-stone-700 text-white'
+                      : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
+                  }`}
+                >
+                  {showInactiveStocks
+                    ? `Sembunyikan Arsip (${inactiveStocksCount})`
+                    : `Arsip (${inactiveStocksCount})`}
+                </button>
+              )}
+            </div>
+          </div>
+          {filteredStocks.length === 0 ? (
+            <div className="rounded-2xl border border-brand-amber-soft bg-white p-8 text-center text-xs text-brand-brown/75">
+              <p>
+                {stockSearch.trim() || stockLevelFilter !== 'all'
+                  ? 'Tidak ada item stok yang cocok dengan filter saat ini.'
+                  : 'Belum ada item stok terdaftar.'}
+              </p>
+              {(stockSearch.trim() !== '' || stockLevelFilter !== 'all') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStockSearch('');
+                    setStockLevelFilter('all');
+                  }}
+                  className="mt-3 inline-flex h-9 items-center rounded-xl border border-brand-amber-soft bg-brand-cream px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream-deep"
+                >
+                  Reset Filter
+                </button>
+              )}
+            </div>
+          ) : (
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            {visibleStocks.map((stock) => (
+            {filteredStocks.map((stock) => (
               <div
                 key={stock.id}
                 className={`rounded-2xl border bg-white p-4 shadow-sm ${
@@ -1063,6 +1155,7 @@ export function MenuStockPage({
               </div>
             ))}
           </div>
+          )}
         </div>
       )}
 

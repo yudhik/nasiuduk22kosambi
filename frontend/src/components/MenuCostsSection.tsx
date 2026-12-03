@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, Coins, RefreshCw, RotateCcw, Save } from 'lucide-react';
+import { ChevronDown, ChevronRight, Coins, RefreshCw, RotateCcw, Save, Search, X } from 'lucide-react';
 import { api } from '../api/client';
 import type { ToastMessage } from './ToastContainer';
 import type { MenuCostsResponse, SingleMenuCostItem } from '../types';
@@ -30,6 +30,7 @@ export function MenuCostsSection({ onToast }: MenuCostsSectionProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<FilterMode>('all');
+  const [categoryFilter, setCategoryFilter] = useState('Semua');
   const [search, setSearch] = useState('');
   const [drafts, setDrafts] = useState<Record<number, RowDraft>>({});
   const [savingId, setSavingId] = useState<number | null>(null);
@@ -60,17 +61,44 @@ export function MenuCostsSection({ onToast }: MenuCostsSectionProps) {
     void loadData();
   }, [loadData]);
 
+  const categories = useMemo(() => {
+    if (!data) return ['Semua'];
+    const set = new Set<string>();
+    for (const item of data.single_menus) set.add(item.category);
+    for (const c of data.combo_menus) set.add(c.category);
+    return ['Semua', ...Array.from(set)];
+  }, [data]);
+
   const filteredSingles = useMemo(() => {
     if (!data) return [];
     const q = search.trim().toLowerCase();
     return data.single_menus.filter((item) => {
       if (filter === 'unset' && item.cost_price !== null) return false;
+      if (categoryFilter !== 'Semua' && item.category !== categoryFilter) return false;
       if (q && !item.name.toLowerCase().includes(q) && !item.category.toLowerCase().includes(q)) {
         return false;
       }
       return true;
     });
-  }, [data, filter, search]);
+  }, [data, filter, categoryFilter, search]);
+
+  const filteredCombos = useMemo(() => {
+    if (!data) return [];
+    const q = search.trim().toLowerCase();
+    return data.combo_menus.filter((c) => {
+      if (filter === 'unset' && c.computed_cost_price !== null) return false;
+      if (categoryFilter !== 'Semua' && c.category !== categoryFilter) return false;
+      if (
+        q &&
+        !c.name.toLowerCase().includes(q) &&
+        !c.category.toLowerCase().includes(q) &&
+        !c.missing_components.some((m) => m.toLowerCase().includes(q))
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [data, filter, categoryFilter, search]);
 
   const handleModeSwitch = (item: SingleMenuCostItem, nextMode: InputMode) => {
     setDrafts((prev) => {
@@ -182,33 +210,83 @@ export function MenuCostsSection({ onToast }: MenuCostsSectionProps) {
       )}
 
       {/* Summary & Filters */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-brand-amber-soft bg-white p-4 shadow-sm">
-        <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-100 text-amber-800">
-            <Coins className="h-5 w-5" />
+      <div className="space-y-3 rounded-2xl border border-brand-amber-soft bg-white p-4 shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-100 text-amber-800">
+              <Coins className="h-5 w-5" />
+            </div>
+            <div>
+              <p className="text-sm font-extrabold text-brand-brown">
+                Modal &amp; Untung per Menu Satuan
+              </p>
+              <p className="text-xs text-brand-brown/70">
+                {data
+                  ? `${data.summary.configured_single_active} dari ${data.summary.total_single_active} menu aktif sudah diisi${
+                      data.summary.unset_single_active > 0
+                        ? ` • ${data.summary.unset_single_active} belum diisi`
+                        : ''
+                    }`
+                  : 'Memuat ringkasan menu...'}
+              </p>
+            </div>
           </div>
-          <div>
-            <p className="text-sm font-extrabold text-brand-brown">
-              Modal &amp; Untung per Menu Satuan
-            </p>
-            <p className="text-xs text-brand-brown/70">
-              {data
-                ? `${data.summary.configured_single_active} dari ${data.summary.total_single_active} menu aktif sudah diisi${
-                    data.summary.unset_single_active > 0
-                      ? ` • ${data.summary.unset_single_active} belum diisi`
-                      : ''
-                  }`
-                : 'Memuat ringkasan menu...'}
-            </p>
-          </div>
+
+          <button
+            type="button"
+            onClick={() => void loadData()}
+            className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-brand-amber-soft bg-white px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+            title="Muat ulang"
+            aria-label="Muat ulang modal menu"
+          >
+            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+            <span className="hidden sm:inline">Muat Ulang</span>
+          </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <div className="relative min-w-[200px] flex-1">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-brand-brown/45" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Cari nama menu, kategori, atau isi paket..."
+              aria-label="Cari modal menu"
+              className="h-10 w-full rounded-xl border border-brand-amber-soft bg-brand-cream/30 pl-9 pr-8 text-xs font-medium text-brand-brown placeholder:text-brand-brown/50 focus:border-brand-orange focus:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+            />
+            {search && (
+              <button
+                type="button"
+                aria-label="Hapus pencarian modal menu"
+                onClick={() => setSearch('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1 text-brand-brown/50 hover:bg-brand-cream hover:text-brand-brown"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+
+          {categories.length > 2 && (
+            <select
+              aria-label="Filter kategori menu"
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+              className="h-10 rounded-xl border border-brand-amber-soft bg-white px-3 text-xs font-semibold text-brand-brown focus:border-brand-orange focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+            >
+              {categories.map((cat) => (
+                <option key={cat} value={cat}>
+                  {cat === 'Semua' ? 'Semua Kategori' : cat}
+                </option>
+              ))}
+            </select>
+          )}
+
           <div className="inline-flex rounded-xl border border-brand-amber-soft bg-brand-cream p-0.5 text-xs font-bold">
             <button
               type="button"
               onClick={() => setFilter('all')}
-              className={`rounded-lg px-3 py-1.5 transition ${
+              className={`min-h-[36px] rounded-lg px-3 transition ${
                 filter === 'all' ? 'bg-brand-orange text-white' : 'text-brand-brown/80'
               }`}
             >
@@ -217,48 +295,49 @@ export function MenuCostsSection({ onToast }: MenuCostsSectionProps) {
             <button
               type="button"
               onClick={() => setFilter('unset')}
-              className={`rounded-lg px-3 py-1.5 transition ${
+              className={`min-h-[36px] rounded-lg px-3 tabular-nums transition ${
                 filter === 'unset' ? 'bg-amber-600 text-white' : 'text-brand-brown/80'
               }`}
             >
               Belum Diisi ({data?.summary.unset_single_active ?? 0})
             </button>
           </div>
-
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Cari menu..."
-            aria-label="Cari menu"
-            className="h-9 w-40 rounded-xl border border-brand-amber-soft bg-white px-3 text-xs font-medium text-brand-brown placeholder:text-brand-brown/45 focus:border-brand-orange focus:outline-none"
-          />
-
-          <button
-            type="button"
-            onClick={() => void loadData()}
-            className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-brand-amber-soft bg-white px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream-deep"
-            title="Muat ulang"
-            aria-label="Muat ulang modal menu"
-          >
-            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-          </button>
         </div>
       </div>
 
       {/* Single Menus Editable List */}
       <div className="rounded-2xl border border-brand-amber-soft bg-white p-4 shadow-sm">
-        <p className="mb-3 text-xs text-brand-brown/75">
-          Pilih salah satu cara isi tiap menu: isi <strong>Modal</strong> atau isi{' '}
-          <strong>Untung</strong> per porsi — angka satunya otomatis dihitung dari Harga Jual.
-        </p>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs text-brand-brown/75">
+            Pilih salah satu cara isi tiap menu: isi <strong>Modal</strong> atau isi{' '}
+            <strong>Untung</strong> per porsi — angka satunya otomatis dihitung dari Harga Jual.
+          </p>
+          {(search.trim() !== '' || categoryFilter !== 'Semua' || filter !== 'all') && data && (
+            <span className="text-[11px] font-bold tabular-nums text-brand-brown/70">
+              Menampilkan {filteredSingles.length} dari {data.single_menus.length} menu
+            </span>
+          )}
+        </div>
 
         {loading && !data ? (
           <p className="py-6 text-center text-xs text-brand-brown/70">Memuat daftar menu...</p>
         ) : filteredSingles.length === 0 ? (
-          <p className="py-6 text-center text-xs text-brand-brown/70">
-            Tidak ada menu satuan yang cocok dengan filter ini.
-          </p>
+          <div className="py-6 text-center text-xs text-brand-brown/75">
+            <p>Tidak ada menu satuan yang cocok dengan filter ini.</p>
+            {(search.trim() !== '' || categoryFilter !== 'Semua' || filter !== 'all') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearch('');
+                  setCategoryFilter('Semua');
+                  setFilter('all');
+                }}
+                className="mt-2 inline-flex h-8 items-center rounded-lg border border-brand-amber-soft bg-white px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream"
+              >
+                Reset Filter
+              </button>
+            )}
+          </div>
         ) : (
           <div className="divide-y divide-brand-amber-soft/50">
             {filteredSingles.map((item) => {
@@ -410,7 +489,7 @@ export function MenuCostsSection({ onToast }: MenuCostsSectionProps) {
       </div>
 
       {/* Combo Menus Read-Only Auto-Calculated Section */}
-      {data && data.combo_menus.length > 0 && (
+      {data && filteredCombos.length > 0 && (
         <div className="rounded-2xl border border-brand-amber-soft bg-white p-4 shadow-sm">
           <button
             type="button"
@@ -420,7 +499,11 @@ export function MenuCostsSection({ onToast }: MenuCostsSectionProps) {
           >
             <div>
               <span className="text-sm font-extrabold text-brand-brown">
-                Menu Paket / Kombinasi ({data.combo_menus.length})
+                Menu Paket / Kombinasi ({filteredCombos.length}
+                {filteredCombos.length !== data.combo_menus.length
+                  ? ` / ${data.combo_menus.length}`
+                  : ''}
+                )
               </span>
               <p className="text-[11px] text-brand-brown/65">
                 Modal dihitung otomatis dari gabungan menu satuan penyusunnya (tidak perlu diisi manual)
@@ -435,7 +518,7 @@ export function MenuCostsSection({ onToast }: MenuCostsSectionProps) {
 
           {showCombos && (
             <div className="mt-3 divide-y divide-brand-amber-soft/50 text-xs tabular-nums">
-              {data.combo_menus.map((c) => (
+              {filteredCombos.map((c) => (
                 <div key={c.menu_item_id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
