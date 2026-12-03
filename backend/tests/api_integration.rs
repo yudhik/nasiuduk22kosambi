@@ -34,6 +34,8 @@ fn test_auth_config(max_failed_attempts: i64, lockout_minutes: i64) -> AuthConfi
         lockout_minutes,
         session_ttl_hours: 12,
         cookie_secure: false,
+        session_retention_days: 30,
+        auth_events_retention_days: 30,
     }
 }
 
@@ -5141,4 +5143,153 @@ async fn daily_email_pdf_report_rbac_validation_and_scheduler_flow() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn auth_retention_policy_endpoint_and_pruning_flow() {
+    let mut cfg = test_auth_config(5, 15);
+    cfg.session_retention_days = 14;
+    cfg.auth_events_retention_days = 45;
+    let (app, pool) = setup_app_with_config(cfg.clone()).await;
+
+    let (st, _, admin_cookie_opt) =
+        login_request(&app, &cfg.admin_username, &cfg.admin_password).await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_cookie = admin_cookie_opt.unwrap();
+
+    // 1. Admin gets active retention policy
+    let (st, body, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/admin/auth-retention",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["session_retention_days"], 14);
+    assert_eq!(body["auth_events_retention_days"], 45);
+    assert_eq!(body["cleanup_interval_hours"], 6);
+
+    // 2. Non-admin (cashier) is forbidden
+    let (_, cashier_res, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        Some(&admin_cookie),
+        Some(json!({
+            "username": "kasir_ret",
+            "full_name": "Kasir Retensi",
+            "password": "Password123!",
+            "role": "cashier"
+        })),
+    )
+    .await;
+    let cashier_id = cashier_res["id"].as_i64().unwrap();
+    let (st, _, cashier_cookie_opt) = login_request(&app, "kasir_ret", "Password123!").await;
+    assert_eq!(st, StatusCode::OK);
+    let cashier_cookie = cashier_cookie_opt.unwrap();
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/admin/auth-retention",
+        Some(&cashier_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 3. Seed sessions & auth_events at distinct ages to verify independent retention & active safety
+    let now = chrono::Local::now();
+    let days_ago = |d: i64| (now - chrono::Duration::days(d)).to_rfc3339();
+    let days_ahead = |d: i64| (now + chrono::Duration::days(d)).to_rfc3339();
+
+    // Active unexpired session (must survive)
+    sqlx::query(
+        "INSERT INTO user_sessions (user_id, token_hash, login_at, logout_at, expires_at) VALUES (?, 'tok_active', ?, NULL, ?)",
+    )
+    .bind(cashier_id)
+    .bind(days_ago(20))
+    .bind(days_ahead(2))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Expired 20 days ago (> 14d -> deleted)
+    sqlx::query(
+        "INSERT INTO user_sessions (user_id, token_hash, login_at, logout_at, expires_at) VALUES (?, 'tok_exp_old', ?, NULL, ?)",
+    )
+    .bind(cashier_id)
+    .bind(days_ago(25))
+    .bind(days_ago(20))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Logged out 20 days ago even with future expires_at (> 14d -> deleted)
+    sqlx::query(
+        "INSERT INTO user_sessions (user_id, token_hash, login_at, logout_at, expires_at) VALUES (?, 'tok_out_old', ?, ?, ?)",
+    )
+    .bind(cashier_id)
+    .bind(days_ago(21))
+    .bind(days_ago(20))
+    .bind(days_ahead(5))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Expired 5 days ago (< 14d -> kept)
+    sqlx::query(
+        "INSERT INTO user_sessions (user_id, token_hash, login_at, logout_at, expires_at) VALUES (?, 'tok_exp_recent', ?, NULL, ?)",
+    )
+    .bind(cashier_id)
+    .bind(days_ago(6))
+    .bind(days_ago(5))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Auth events: 60 days old (> 45d -> deleted) & 20 days old (< 45d -> kept)
+    sqlx::query(
+        "INSERT INTO auth_events (user_id, username, event_type, detail, created_at) VALUES (?, 'kasir_ret', 'LOGIN_FAILED', 'old_60d', ?)",
+    )
+    .bind(cashier_id)
+    .bind(days_ago(60))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO auth_events (user_id, username, event_type, detail, created_at) VALUES (?, 'kasir_ret', 'LOGIN_FAILED', 'recent_20d', ?)",
+    )
+    .bind(cashier_id)
+    .bind(days_ago(20))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    nota_digital_backend::auth::prune_old_auth_records(&pool, 14, 45)
+        .await
+        .unwrap();
+
+    let remaining_tokens: Vec<(String,)> =
+        sqlx::query_as("SELECT token_hash FROM user_sessions WHERE token_hash LIKE 'tok_%'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let tokens: Vec<String> = remaining_tokens.into_iter().map(|r| r.0).collect();
+    assert!(tokens.contains(&"tok_active".to_string()));
+    assert!(tokens.contains(&"tok_exp_recent".to_string()));
+    assert!(!tokens.contains(&"tok_exp_old".to_string()));
+    assert!(!tokens.contains(&"tok_out_old".to_string()));
+
+    let remaining_events: Vec<(String,)> = sqlx::query_as(
+        "SELECT detail FROM auth_events WHERE detail IN ('old_60d', 'recent_20d')",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let event_details: Vec<String> = remaining_events.into_iter().map(|r| r.0).collect();
+    assert_eq!(event_details, vec!["recent_20d".to_string()]);
 }

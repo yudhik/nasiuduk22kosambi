@@ -25,6 +25,7 @@ import {
   STORE_NAME,
   type AdminUser,
   type AuthEventLog,
+  type AuthRetentionPolicy,
   type AuthUser,
   type ReceiptHeaderFontSize,
   type ReceiptSettings,
@@ -74,6 +75,7 @@ export function AdminUsersPage({
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [sessions, setSessions] = useState<UserSessionLog[]>([]);
   const [events, setEvents] = useState<AuthEventLog[]>([]);
+  const [retentionPolicy, setRetentionPolicy] = useState<AuthRetentionPolicy | null>(null);
   const [filterUserId, setFilterUserId] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -146,10 +148,11 @@ export function AdminUsersPage({
       setLoading(true);
       setError(null);
       const uid = filterUserId ? Number(filterUserId) : undefined;
-      const [uList, sList, eList, rCfg, pCfg, hInfo] = await Promise.all([
+      const [uList, sList, eList, retPolicy, rCfg, pCfg, hInfo] = await Promise.all([
         api.adminListUsers(),
         api.adminListSessions(uid, 150),
         api.adminListAuthEvents(uid, 150),
+        api.adminGetAuthRetention().catch(() => null),
         api.getReceiptSettings(),
         api.getPaymentSettings(),
         api.health().catch(() => null),
@@ -157,6 +160,7 @@ export function AdminUsersPage({
       setUsers(uList);
       setSessions(sList);
       setEvents(eList);
+      setRetentionPolicy(retPolicy);
       if (hInfo?.version) {
         const sha = hInfo.git_sha && hInfo.git_sha !== 'unknown' ? ` (${hInfo.git_sha})` : '';
         setAppVersion(`v${hInfo.version}${sha}`);
@@ -674,6 +678,20 @@ export function AdminUsersPage({
       {/* SECTION 2: LOGIN / LOGOUT SESSIONS */}
       {section === 'sessions' && (
         <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+          {retentionPolicy && (
+            <div className="flex items-start gap-2 border-b border-brand-amber-soft/70 bg-brand-cream/60 px-4 py-2.5 text-xs text-brand-brown">
+              <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-brand-orange-dark" />
+              <p>
+                Retensi otomatis: riwayat sesi logout/kedaluwarsa &gt;{' '}
+                <strong className="tabular-nums">{retentionPolicy.session_retention_days} hari</strong>{' '}
+                dibersihkan tiap {retentionPolicy.cleanup_interval_hours} jam (sesi aktif tidak pernah dihapus)
+                {' · '}env{' '}
+                <code className="rounded bg-white/90 px-1 py-0.5 font-mono text-[11px] text-brand-brown">
+                  SESSION_RETENTION_DAYS
+                </code>
+              </p>
+            </div>
+          )}
           <div className="overflow-x-auto">
             <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
               <thead className="bg-slate-50 text-[11px] font-bold uppercase tracking-wide text-slate-500">
@@ -730,6 +748,19 @@ export function AdminUsersPage({
       {/* SECTION 3: SECURITY AUDIT EVENTS */}
       {section === 'events' && (
         <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+          {retentionPolicy && (
+            <div className="flex items-start gap-2 border-b border-brand-amber-soft/70 bg-brand-cream/60 px-4 py-2.5 text-xs text-brand-brown">
+              <History className="mt-0.5 h-3.5 w-3.5 shrink-0 text-brand-orange-dark" />
+              <p>
+                Retensi otomatis: log keamanan &gt;{' '}
+                <strong className="tabular-nums">{retentionPolicy.auth_events_retention_days} hari</strong>{' '}
+                dibersihkan tiap {retentionPolicy.cleanup_interval_hours} jam · env{' '}
+                <code className="rounded bg-white/90 px-1 py-0.5 font-mono text-[11px] text-brand-brown">
+                  AUTH_EVENTS_RETENTION_DAYS
+                </code>
+              </p>
+            </div>
+          )}
           <div className="overflow-x-auto">
             <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
               <thead className="bg-slate-50 text-[11px] font-bold uppercase tracking-wide text-slate-500">
