@@ -2084,7 +2084,11 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                             type="button"
                             onClick={() => {
                               setDate(d.business_date);
+                              setDailySubTab('summary');
+                              setMovementsPage(1);
+                              setDrilldown(null);
                               setTab('daily');
+                              window.scrollTo({ top: 0, behavior: 'smooth' });
                             }}
                             className="block w-full rounded-xl border border-brand-amber-soft/60 bg-brand-cream/40 p-3 text-left text-xs transition hover:border-brand-orange hover:bg-brand-cream/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
                           >
