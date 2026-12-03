@@ -3,20 +3,27 @@ use axum::{
     http::{header, Method, Request, StatusCode},
 };
 use http_body_util::BodyExt;
+use chrono::TimeZone;
 use nota_digital_backend::{
     auth::{sync_env_admin, unlock_user_by_username, AuthConfig},
     build_router,
-    db::init_pool,
+    db::{init_pool, today_wib_date, wib_offset},
+    email_report::{
+        run_scheduled_tick_at, EmailSendError, EmailSender, OutgoingEmail, SmtpConfig,
+        SmtpConfigState, SmtpTlsMode,
+    },
     models::{
-        AdminUserSummary, AuthUserResponse, DailyExpense, DailyReportResponse,
-        ImportMenuCsvResponse, MenuCostsResponse, MenuItem, OrderDetail, PaymentSettings,
-        PerformanceAnalyticsResponse, PromotionResponse, ReceiptSettings, ResetStoreDayResponse,
-        SalesChannel, SingleMenuCostItem, StockItem, StoreStatusResponse, UserSessionLog,
+        AdminUserSummary, AuthUserResponse, DailyEmailStatusResponse, DailyExpense,
+        DailyReportResponse, EmailReportLogItem, EmailReportSettingsResponse, ImportMenuCsvResponse,
+        MenuCostsResponse, MenuItem, OrderDetail, PaymentSettings, PerformanceAnalyticsResponse,
+        PromotionResponse, ReceiptSettings, ResetStoreDayResponse, SalesChannel,
+        SendDailyEmailResponse, SingleMenuCostItem, StockItem, StoreStatusResponse, UserSessionLog,
     },
     AppState,
 };
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
+use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 
 fn test_auth_config(max_failed_attempts: i64, lockout_minutes: i64) -> AuthConfig {
@@ -4579,4 +4586,559 @@ async fn menu_cost_and_profit_analytics_flow() {
             .await
             .unwrap();
     assert_eq!(snap2, Some(13000));
+}
+
+#[derive(Default)]
+struct MockEmailSender {
+    sent: Mutex<Vec<OutgoingEmail>>,
+    next_error: Mutex<Option<EmailSendError>>,
+}
+
+#[axum::async_trait]
+impl EmailSender for MockEmailSender {
+    async fn send(&self, _smtp: &SmtpConfig, email: OutgoingEmail) -> Result<(), EmailSendError> {
+        if let Some(err) = self.next_error.lock().unwrap().take() {
+            return Err(err);
+        }
+        self.sent.lock().unwrap().push(email);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn daily_email_pdf_report_rbac_validation_and_scheduler_flow() {
+    let cfg = test_auth_config(5, 15);
+    let pool = init_pool("sqlite::memory:", false)
+        .await
+        .expect("failed to init in-memory sqlite");
+    sync_env_admin(&pool, &cfg)
+        .await
+        .expect("failed to sync env admin");
+
+    let mock_sender = Arc::new(MockEmailSender::default());
+    let smtp_state = SmtpConfigState::Configured(SmtpConfig {
+        host: "smtp.gmail.com".to_string(),
+        port: 587,
+        tls_mode: SmtpTlsMode::StartTls,
+        username: "warung@gmail.com".to_string(),
+        password: "super-secret-app-password".to_string(),
+        from_email: "warung@gmail.com".to_string(),
+        from_name: "Nasi Uduk 22 Kosambi".to_string(),
+    });
+    let state = AppState::new(pool.clone(), cfg.clone())
+        .with_email_config(smtp_state, mock_sender.clone());
+    let app = build_router(state.clone(), None);
+
+    let (st, _, admin_cookie_opt) =
+        login_request(&app, &cfg.admin_username, &cfg.admin_password).await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_cookie = admin_cookie_opt.unwrap();
+
+    // Create owner, cashier, and waiter accounts
+    for (username, role) in [
+        ("owner_mail", "owner"),
+        ("cashier_mail", "cashier"),
+        ("waiter_mail", "waiter"),
+    ] {
+        let (cst, _, _) = send_json_with_cookie(
+            &app,
+            Method::POST,
+            "/api/admin/users",
+            Some(&admin_cookie),
+            Some(json!({
+                "username": username,
+                "full_name": username,
+                "password": "Password123!",
+                "role": role
+            })),
+        )
+        .await;
+        assert_eq!(cst, StatusCode::CREATED);
+    }
+
+    let owner_cookie = login_request(&app, "owner_mail", "Password123!").await.2.unwrap();
+    let cashier_cookie = login_request(&app, "cashier_mail", "Password123!").await.2.unwrap();
+    let waiter_cookie = login_request(&app, "waiter_mail", "Password123!").await.2.unwrap();
+
+    // 1. Default settings check (23:30 WIB, disabled, secrets never leaked)
+    let (st, cfg_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/admin/email-report-settings",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let raw_json = cfg_val.to_string();
+    assert!(!raw_json.contains("super-secret-app-password"));
+    let settings: EmailReportSettingsResponse = serde_json::from_value(cfg_val).unwrap();
+    assert!(!settings.enabled);
+    assert_eq!(settings.send_time_wib, "23:30");
+    assert!(settings.recipients.is_empty());
+    assert!(settings.smtp.configured);
+
+    // 2. RBAC enforcement
+    for forbidden_cookie in [&waiter_cookie, &cashier_cookie] {
+        let (st, _, _) = send_json_with_cookie(
+            &app,
+            Method::GET,
+            "/api/reports/daily/email-status",
+            Some(forbidden_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let (st, _, _) = send_json_with_cookie(
+            &app,
+            Method::POST,
+            "/api/reports/daily/send-email",
+            Some(forbidden_cookie),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    // Owner cannot access admin email settings or logs
+    for (method, path) in [
+        (Method::GET, "/api/admin/email-report-settings"),
+        (Method::GET, "/api/admin/email-report-logs"),
+    ] {
+        let (st, _, _) =
+            send_json_with_cookie(&app, method, path, Some(&owner_cookie), None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/admin/email-report-settings/test",
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        "/api/admin/email-report-settings",
+        Some(&owner_cookie),
+        Some(json!({ "enabled": true, "send_time_wib": "23:30", "recipients": ["a@b.com"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Owner CAN check email status (initially cannot send until recipients are configured)
+    let (st, status_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/reports/daily/email-status",
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let email_status: DailyEmailStatusResponse = serde_json::from_value(status_val).unwrap();
+    assert!(!email_status.can_send);
+    assert!(email_status.smtp_configured);
+
+    // 3. Input validation guards
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        "/api/admin/email-report-settings",
+        Some(&admin_cookie),
+        Some(json!({ "enabled": true, "send_time_wib": "25:00", "recipients": ["a@b.com"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        "/api/admin/email-report-settings",
+        Some(&admin_cookie),
+        Some(json!({ "enabled": true, "send_time_wib": "23:30", "recipients": [] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        "/api/admin/email-report-settings",
+        Some(&admin_cookie),
+        Some(json!({
+            "enabled": false,
+            "send_time_wib": "23:30",
+            "recipients": ["evil@example.com\r\nBcc:leak@example.com"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 4. Save recipients + send Test email + verify 30s cooldown
+    let (st, saved_val, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        "/api/admin/email-report-settings",
+        Some(&admin_cookie),
+        Some(json!({
+            "enabled": false,
+            "send_time_wib": "23:30",
+            "recipients": [" Owner@Warung.ID ", "owner@warung.id", "partner@warung.id"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let saved: EmailReportSettingsResponse = serde_json::from_value(saved_val).unwrap();
+    assert_eq!(
+        saved.recipients,
+        vec!["owner@warung.id".to_string(), "partner@warung.id".to_string()]
+    );
+
+    let (st, test_res_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/admin/email-report-settings/test",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let test_res: SendDailyEmailResponse = serde_json::from_value(test_res_val).unwrap();
+    assert_eq!(test_res.log.trigger_type, "TEST");
+    assert_eq!(test_res.log.status, "SENT");
+    assert_eq!(test_res.log.recipient_count, 2);
+
+    // Second immediate test should hit 429 cooldown
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/admin/email-report-settings/test",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+
+    // 5. Future date rejected on manual send
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/reports/daily/send-email",
+        Some(&owner_cookie),
+        Some(json!({ "business_date": "2099-01-01" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 6. Owner sends manual report on zero-activity day (store NOT_OPENED, 0 orders/expenses)
+    let today_wib = today_wib_date();
+    let (st, zero_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/reports/daily/send-email",
+        Some(&owner_cookie),
+        Some(json!({ "business_date": today_wib })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let zero_res: SendDailyEmailResponse = serde_json::from_value(zero_val).unwrap();
+    assert!(zero_res.log.is_zero_activity);
+    assert_eq!(zero_res.log.pdf_bytes, 0);
+    // Owner should not receive the recipient email list in SendDailyEmailResponse
+    assert!(zero_res.log.recipients.is_empty());
+    assert_eq!(zero_res.log.recipient_count, 2);
+    {
+        let sent = mock_sender.sent.lock().unwrap();
+        let last = sent.last().unwrap();
+        assert!(last.attachment.is_none());
+        assert!(last.body_text.contains("Tidak ada aktivitas/transaksi hari ini"));
+    }
+
+    // Immediate second manual send hits 429 cooldown
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/reports/daily/send-email",
+        Some(&owner_cookie),
+        Some(json!({ "business_date": today_wib })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+
+    // Age previous manual log so we can verify active-day PDF send cleanly without sleeping 30s
+    sqlx::query("UPDATE email_report_logs SET started_at = '2020-01-01T00:00:00+07:00' WHERE trigger_type = 'MANUAL'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 7. Create active day with loss-making menu (!!!), expense, and paid order
+    let (st, menu_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/menus",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Tempe Cuci Gudang",
+            "category": "Lauk",
+            "price": 10000,
+            "create_self_stock_qty": 1,
+            "stock_requirements": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let menu_id = menu_val["id"].as_i64().unwrap();
+    let stock_id = menu_val["stock_requirements"][0]["stock_item_id"]
+        .as_i64()
+        .unwrap();
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::PUT,
+        &format!("/api/finance/menu-costs/{menu_id}"),
+        Some(&owner_cookie),
+        Some(json!({ "cost_price": 14000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/store/open",
+        Some(&owner_cookie),
+        Some(json!({ "stocks": [{ "stock_item_id": stock_id, "initial_stock": 10 }] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, channels_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/channels?active_only=true",
+        Some(&waiter_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let reg_cid = serde_json::from_value::<Vec<SalesChannel>>(channels_val)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.code == "regular")
+        .unwrap()
+        .id;
+
+    let (st, order_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/orders",
+        Some(&waiter_cookie),
+        Some(json!({
+            "channel_id": reg_cid,
+            "customer_label": "Bungkus",
+            "items": [{ "menu_item_id": menu_id, "quantity": 2 }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let order_id = order_val["id"].as_i64().unwrap();
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        &format!("/api/orders/{order_id}/pay"),
+        Some(&cashier_cookie),
+        Some(json!({ "payment_method": "CASH", "cash_received": 20000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/expenses",
+        Some(&owner_cookie),
+        Some(json!({
+            "business_date": today_wib,
+            "title": "Plastik",
+            "category": "Operasional",
+            "amount": 3000
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, pdf_res_val, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/reports/daily/send-email",
+        Some(&owner_cookie),
+        Some(json!({ "business_date": today_wib })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pdf_res: SendDailyEmailResponse = serde_json::from_value(pdf_res_val).unwrap();
+    assert!(!pdf_res.log.is_zero_activity);
+    assert!(pdf_res.log.pdf_bytes > 500);
+    {
+        let sent = mock_sender.sent.lock().unwrap();
+        let last = sent.last().unwrap();
+        let (fname, bytes) = last.attachment.as_ref().expect("PDF attachment present");
+        assert!(fname.ends_with(".pdf"));
+        let pdf_txt = String::from_utf8_lossy(bytes);
+        assert!(pdf_txt.starts_with("%PDF-"));
+        assert!(pdf_txt.trim_end().ends_with("%%EOF"));
+        assert!(pdf_txt.contains("!!! Tempe Cuci Gudang"));
+    }
+
+    // 8. Scheduler deterministic checks: min_schedule_date gate, transient retry, and idempotency
+    sqlx::query(
+        "UPDATE email_report_settings SET enabled = 1, send_time_wib = '23:30', min_schedule_date = '2026-12-03' WHERE id = 1",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let wib = wib_offset();
+    // Before min_schedule_date even at 23:45 -> skip
+    let t_prev = wib.with_ymd_and_hms(2026, 12, 2, 23, 45, 0).unwrap();
+    assert!(run_scheduled_tick_at(&state, t_prev).await.unwrap().is_none());
+
+    // On target date before 23:30 -> skip
+    let t_early = wib.with_ymd_and_hms(2026, 12, 3, 23, 29, 0).unwrap();
+    assert!(run_scheduled_tick_at(&state, t_early).await.unwrap().is_none());
+
+    // Transient failure at 23:30 -> recorded as FAILED attempt 1 with retry scheduled
+    *mock_sender.next_error.lock().unwrap() = Some(EmailSendError {
+        retryable: true,
+        message: "Koneksi sementara terputus".to_string(),
+    });
+    let t_due = wib.with_ymd_and_hms(2026, 12, 3, 23, 30, 0).unwrap();
+    let fail_log = run_scheduled_tick_at(&state, t_due).await.unwrap().unwrap();
+    assert_eq!(fail_log.status, "FAILED");
+    assert_eq!(fail_log.attempt_count, 1);
+    assert!(fail_log.next_retry_at.is_some());
+
+    // Before backoff expires (+5m from 23:30 = 23:35) -> skipped
+    let t_too_soon = wib.with_ymd_and_hms(2026, 12, 3, 23, 34, 0).unwrap();
+    assert!(run_scheduled_tick_at(&state, t_too_soon).await.unwrap().is_none());
+
+    // After +5m backoff expires -> retries naturally and succeeds
+    let t_retry = wib.with_ymd_and_hms(2026, 12, 3, 23, 36, 0).unwrap();
+    let ok_log = run_scheduled_tick_at(&state, t_retry).await.unwrap().unwrap();
+    assert_eq!(ok_log.status, "SENT");
+    assert_eq!(ok_log.attempt_count, 2);
+
+    // Subsequent ticks same day never duplicate
+    let t_dup = wib.with_ymd_and_hms(2026, 12, 3, 23, 40, 0).unwrap();
+    assert!(run_scheduled_tick_at(&state, t_dup).await.unwrap().is_none());
+
+    // Verify Admin logs endpoint returns recent entries
+    let (st, logs_val, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/admin/email-report-logs?limit=10",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let logs: Vec<EmailReportLogItem> = serde_json::from_value(logs_val).unwrap();
+    assert!(logs.len() >= 4);
+
+    // 9. Exhaust MAX_SCHEDULED_ATTEMPTS (3) across midnight without duplicate 4th attempt
+    sqlx::query(
+        "UPDATE email_report_settings SET enabled = 1, send_time_wib = '23:55', min_schedule_date = '2026-12-04' WHERE id = 1",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    *mock_sender.next_error.lock().unwrap() = Some(EmailSendError {
+        retryable: true,
+        message: "SMTP sibuk".into(),
+    });
+    let att1 = run_scheduled_tick_at(&state, wib.with_ymd_and_hms(2026, 12, 4, 23, 55, 0).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(att1.status, "FAILED");
+    assert_eq!(att1.attempt_count, 1);
+
+    // Retry #2 crosses midnight into 2026-12-05 00:01 WIB!
+    *mock_sender.next_error.lock().unwrap() = Some(EmailSendError {
+        retryable: true,
+        message: "SMTP masih sibuk".into(),
+    });
+    let att2 = run_scheduled_tick_at(&state, wib.with_ymd_and_hms(2026, 12, 5, 0, 1, 0).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(att2.business_date, "2026-12-04");
+    assert_eq!(att2.attempt_count, 2);
+    assert!(att2.next_retry_at.is_some());
+
+    // Retry #3 exhausts retries -> next_retry_at becomes None
+    *mock_sender.next_error.lock().unwrap() = Some(EmailSendError {
+        retryable: true,
+        message: "SMTP tetap gagal".into(),
+    });
+    let att3 = run_scheduled_tick_at(&state, wib.with_ymd_and_hms(2026, 12, 5, 0, 17, 0).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(att3.attempt_count, 3);
+    assert_eq!(att3.status, "FAILED");
+    assert!(att3.next_retry_at.is_none());
+
+    // No 4th attempt is made
+    assert!(
+        run_scheduled_tick_at(&state, wib.with_ymd_and_hms(2026, 12, 5, 1, 0, 0).unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 10. Global stale PENDING sweep handles MANUAL / TEST rows older than 300s
+    sqlx::query(
+        "INSERT INTO email_report_logs (business_date, trigger_type, status, started_at) VALUES ('2026-12-05', 'MANUAL', 'PENDING', '2026-12-05T10:00:00+07:00')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        run_scheduled_tick_at(&state, wib.with_ymd_and_hms(2026, 12, 5, 10, 6, 0).unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (swept_status,): (String,) = sqlx::query_as(
+        "SELECT status FROM email_report_logs WHERE business_date = '2026-12-05' AND trigger_type = 'MANUAL'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(swept_status, "FAILED");
+
+    // 11. Manual failure returns 502 and transitions log to FAILED (no hanging PENDING)
+    sqlx::query("UPDATE email_report_logs SET started_at = '2020-01-01T00:00:00+07:00' WHERE trigger_type = 'MANUAL'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    *mock_sender.next_error.lock().unwrap() = Some(EmailSendError {
+        retryable: false,
+        message: "Autentikasi gagal".into(),
+    });
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/reports/daily/send-email",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY);
 }

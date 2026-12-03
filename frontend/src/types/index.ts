@@ -673,3 +673,64 @@ export interface MenuCostsResponse {
   combo_menus: ComboMenuCostItem[];
   summary: MenuCostSummaryCounts;
 }
+
+export interface SmtpStatusInfo {
+  configured: boolean;
+  status: 'CONFIGURED' | 'UNCONFIGURED' | 'INVALID' | string;
+  message: string;
+  host: string | null;
+  port: number | null;
+  tls_mode: string | null;
+  from_address: string | null;
+}
+
+export interface EmailReportLogItem {
+  id: number;
+  business_date: string;
+  trigger_type: 'SCHEDULED' | 'MANUAL' | 'TEST' | string;
+  status: 'PENDING' | 'SENT' | 'FAILED' | string;
+  is_zero_activity: boolean;
+  recipients: string[];
+  recipient_count: number;
+  subject: string;
+  pdf_bytes: number;
+  attempt_count: number;
+  next_retry_at: string | null;
+  error_message: string;
+  triggered_by_username: string;
+  started_at: string;
+  completed_at: string | null;
+}
+
+export interface EmailReportSettingsResponse {
+  enabled: boolean;
+  send_time_wib: string;
+  recipients: string[];
+  min_schedule_date: string | null;
+  next_scheduled_run_wib: string | null;
+  updated_at: string;
+  updated_by_username: string;
+  smtp: SmtpStatusInfo;
+  last_log: EmailReportLogItem | null;
+}
+
+export interface UpdateEmailReportSettingsPayload {
+  enabled: boolean;
+  send_time_wib: string;
+  recipients: string[];
+}
+
+export interface DailyEmailStatusResponse {
+  can_send: boolean;
+  smtp_configured: boolean;
+  recipient_count: number;
+  enabled: boolean;
+  send_time_wib: string;
+  last_sent_at: string | null;
+  reason: string | null;
+}
+
+export interface SendDailyEmailResponse {
+  log: EmailReportLogItem;
+  message: string;
+}

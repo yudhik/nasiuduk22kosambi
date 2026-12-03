@@ -39,6 +39,9 @@ pub enum AppError {
     #[error("{0}")]
     Internal(String),
 
+    #[error("{0}")]
+    BadGateway(String),
+
     #[error("Terjadi kesalahan database: {0}")]
     Database(#[from] sqlx::Error),
 }
@@ -76,6 +79,7 @@ impl IntoResponse for AppError {
                     "Terjadi kesalahan internal pada server".to_string(),
                 )
             }
+            AppError::BadGateway(msg) => (StatusCode::BAD_GATEWAY, "EMAIL_DELIVERY_ERROR", msg.clone()),
             AppError::Database(err) => {
                 // Map SQLite UNIQUE constraint violation (2067) to 409 Conflict as defense-in-depth
                 if let sqlx::Error::Database(db_err) = err {
