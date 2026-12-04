@@ -13,10 +13,13 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
   TrendingUp,
+  X,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { BottomSheet } from '../components/BottomSheet';
+import { PaginationBar } from '../components/PaginationBar';
 import type { ToastMessage } from '../components/ToastContainer';
 import type {
   AnalyticsPreset,
@@ -41,6 +44,8 @@ interface PhysicalDraft {
 }
 
 type ReportTab = 'daily' | 'analytics';
+type DailySubTab = 'summary' | 'menu' | 'stock';
+type AnalyticsSubTab = 'finance' | 'patterns' | 'ops';
 
 type DrilldownTarget =
   | {
@@ -131,10 +136,20 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
 
   // === Daily Report State ===
   const [date, setDate] = useState(todayLocalDate);
+  const [dailySubTab, setDailySubTab] = useState<DailySubTab>('summary');
+  const [dailyMenuSearch, setDailyMenuSearch] = useState('');
+  const [dailyStockSearch, setDailyStockSearch] = useState('');
+  const [onlyVarianceStocks, setOnlyVarianceStocks] = useState(false);
   const [report, setReport] = useState<DailyReportResponse | null>(null);
   const [dailyOrders, setDailyOrders] = useState<OrderDetail[]>([]);
   const [drilldown, setDrilldown] = useState<DrilldownTarget | null>(null);
   const [movements, setMovements] = useState<StockMovement[]>([]);
+  const [movementsTotal, setMovementsTotal] = useState(0);
+  const [movementsTotalPages, setMovementsTotalPages] = useState(1);
+  const [movementsPage, setMovementsPage] = useState(1);
+  const [movementType, setMovementType] = useState('');
+  const [movementQuery, setMovementQuery] = useState('');
+  const [loadingMovements, setLoadingMovements] = useState(false);
   const [showMovements, setShowMovements] = useState(false);
   const [drafts, setDrafts] = useState<Record<number, PhysicalDraft>>({});
   const [dirty, setDirty] = useState(false);
@@ -147,6 +162,7 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
   const dailyReqSeq = useRef(0);
 
   // === Performance Analytics State ===
+  const [analyticsSubTab, setAnalyticsSubTab] = useState<AnalyticsSubTab>('finance');
   const [preset, setPreset] = useState<AnalyticsPreset>('7d');
   const [customFrom, setCustomFrom] = useState(todayLocalDate);
   const [customTo, setCustomTo] = useState(todayLocalDate);
@@ -171,6 +187,7 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
     if (!nextDate || nextDate === date) return;
     if (!confirmDiscardDirty()) return;
     setDrilldown(null);
+    setMovementsPage(1);
     setDate(nextDate);
   };
 
@@ -180,14 +197,12 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
       setLoadingDaily(true);
       setError(null);
       setOpnameError(null);
-      const [rep, movs, orders] = await Promise.all([
+      const [rep, orders] = await Promise.all([
         api.getDailyReport(date),
-        api.listStockMovements(date),
         api.listOrders(date),
       ]);
       if (seq !== dailyReqSeq.current) return;
       setReport(rep);
-      setMovements(movs);
       setDailyOrders(orders);
       setDrafts(buildDraftsFromReport(rep));
       setDirty(false);
@@ -200,6 +215,38 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
       }
     }
   }, [date]);
+
+  useEffect(() => {
+    if (tab !== 'daily') return;
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        setLoadingMovements(true);
+        const res = await api.listStockMovements(
+          date,
+          {
+            movementType: movementType || undefined,
+            q: movementQuery || undefined,
+            page: movementsPage,
+            limit: 20,
+          },
+          ctrl.signal
+        );
+        setMovements(res.items);
+        setMovementsTotal(res.total);
+        setMovementsTotalPages(res.total_pages);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+      } finally {
+        if (!ctrl.signal.aborted) setLoadingMovements(false);
+      }
+    }, movementQuery ? 250 : 0);
+
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [tab, date, movementType, movementQuery, movementsPage]);
 
   const loadEmailStatus = useCallback(async () => {
     try {
@@ -271,6 +318,37 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
   }, [tab, loadDaily, loadAnalytics, storeStatus?.status]);
 
   const isDayClosed = report?.store_status === 'CLOSED';
+
+  const stockVarianceIds = new Set<number>();
+  if (report) {
+    for (const row of report.stock_reconciliation) {
+      const raw = drafts[row.stock_item_id]?.physical ?? '';
+      const parsed = parseNonNegativeInt(raw);
+      if (parsed !== null && parsed !== row.system_remaining) {
+        stockVarianceIds.add(row.stock_item_id);
+      }
+    }
+  }
+  const stockVarianceCount = stockVarianceIds.size;
+
+  const filteredDailyStocks = report
+    ? report.stock_reconciliation.filter((row) => {
+        if (onlyVarianceStocks && !stockVarianceIds.has(row.stock_item_id)) return false;
+        const q = dailyStockSearch.trim().toLowerCase();
+        if (q && !row.stock_name.toLowerCase().includes(q) && !row.unit.toLowerCase().includes(q)) {
+          return false;
+        }
+        return true;
+      })
+    : [];
+
+  const filteredDailyMenus = report
+    ? report.sales_by_menu.filter((m) => {
+        const q = dailyMenuSearch.trim().toLowerCase();
+        if (q && !m.menu_name.toLowerCase().includes(q)) return false;
+        return true;
+      })
+    : [];
 
   const handleResetOpname = () => {
     if (!report) return;
@@ -344,18 +422,18 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
   return (
     <div className="space-y-4">
       {/* Top Switcher */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
+      <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
         <div
           role="tablist"
           aria-label="Jenis laporan"
-          className="inline-flex rounded-xl border border-brand-amber-soft bg-white p-1"
+          className="grid grid-cols-2 rounded-xl border border-brand-amber-soft bg-white p-1 sm:inline-flex"
         >
           <button
             type="button"
             role="tab"
             aria-selected={tab === 'daily'}
             onClick={() => handleTabChange('daily')}
-            className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-bold transition ${
+            className={`inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-3.5 text-xs font-bold transition sm:min-h-[36px] ${
               tab === 'daily'
                 ? 'bg-brand-orange-dark text-white'
                 : 'text-brand-brown/80 hover:bg-brand-cream'
@@ -369,7 +447,7 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
             role="tab"
             aria-selected={tab === 'analytics'}
             onClick={() => handleTabChange('analytics')}
-            className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-bold transition ${
+            className={`inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-3.5 text-xs font-bold transition sm:min-h-[36px] ${
               tab === 'analytics'
                 ? 'bg-brand-orange-dark text-white'
                 : 'text-brand-brown/80 hover:bg-brand-cream'
@@ -381,78 +459,83 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
         </div>
 
         {tab === 'daily' && (
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex items-center rounded-xl border border-brand-amber bg-white p-0.5">
+          <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
+            <div className="flex items-center gap-2">
+              <div className="inline-flex flex-1 items-center justify-between rounded-xl border border-brand-amber bg-white p-0.5 sm:flex-initial">
+                <button
+                  type="button"
+                  aria-label="Hari sebelumnya"
+                  title="Hari sebelumnya"
+                  onClick={() => handleDateChange(shiftLocalDate(date, -1))}
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-brand-brown transition hover:bg-brand-cream-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </button>
+                <input
+                  type="date"
+                  aria-label="Tanggal laporan harian"
+                  value={date}
+                  onChange={(e) => handleDateChange(e.target.value)}
+                  className="h-9 bg-transparent px-2 text-xs font-bold tabular-nums text-brand-brown focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+                />
+                <button
+                  type="button"
+                  aria-label="Hari berikutnya"
+                  title="Hari berikutnya"
+                  disabled={date >= todayLocalDate()}
+                  onClick={() => handleDateChange(shiftLocalDate(date, 1))}
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-brand-brown transition hover:bg-brand-cream-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </button>
+              </div>
+              {date !== todayLocalDate() && (
+                <button
+                  type="button"
+                  onClick={() => handleDateChange(todayLocalDate())}
+                  className="inline-flex h-10 shrink-0 items-center rounded-xl border border-brand-amber bg-brand-cream px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+                >
+                  Hari Ini
+                </button>
+              )}
               <button
                 type="button"
-                aria-label="Hari sebelumnya"
-                title="Hari sebelumnya"
-                onClick={() => handleDateChange(shiftLocalDate(date, -1))}
-                className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-brand-brown transition hover:bg-brand-cream-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+                aria-label="Muat ulang laporan harian"
+                title="Muat ulang"
+                onClick={() => {
+                  if (!confirmDiscardDirty()) return;
+                  setDrilldown(null);
+                  void loadDaily();
+                }}
+                className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-brand-amber bg-white text-xs font-bold text-brand-brown hover:bg-brand-cream-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
               >
-                <ChevronLeft className="h-4 w-4" />
-              </button>
-              <input
-                type="date"
-                aria-label="Tanggal laporan harian"
-                value={date}
-                onChange={(e) => handleDateChange(e.target.value)}
-                className="h-9 bg-transparent px-2 text-xs font-bold tabular-nums text-brand-brown focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
-              />
-              <button
-                type="button"
-                aria-label="Hari berikutnya"
-                title="Hari berikutnya"
-                disabled={date >= todayLocalDate()}
-                onClick={() => handleDateChange(shiftLocalDate(date, 1))}
-                className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-brand-brown transition hover:bg-brand-cream-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange disabled:cursor-not-allowed disabled:opacity-35"
-              >
-                <ChevronRight className="h-4 w-4" />
+                <RefreshCw className={`h-4 w-4 ${loadingDaily ? 'animate-spin' : ''}`} />
               </button>
             </div>
-            {date !== todayLocalDate() && (
+
+            <div className="grid grid-cols-2 gap-2 sm:flex sm:items-center">
+              <a
+                href={api.getCsvExportUrl(date)}
+                download={`laporan-${date}.csv`}
+                className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl bg-brand-brown px-3.5 text-xs font-bold text-brand-cream hover:bg-brand-brown-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+              >
+                <Download className="h-4 w-4" />
+                <span>Export CSV</span>
+              </a>
               <button
                 type="button"
-                onClick={() => handleDateChange(todayLocalDate())}
-                className="inline-flex h-10 items-center rounded-xl border border-brand-amber bg-brand-cream px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+                onClick={() => void handleSendDailyEmail()}
+                disabled={!emailStatus?.can_send || sendingEmail}
+                title={
+                  emailStatus?.reason ??
+                  'Kirim laporan PDF & analisa harian tanggal ini ke email penerima'
+                }
+                className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl bg-brand-orange px-3.5 text-xs font-bold text-white shadow-sm transition hover:bg-brand-orange-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange disabled:cursor-not-allowed disabled:opacity-45"
               >
-                Hari Ini
+                <Mail className="h-4 w-4" />
+                <span>{sendingEmail ? 'Mengirim...' : 'Kirim Email'}</span>
               </button>
-            )}
-            <button
-              type="button"
-              aria-label="Muat ulang laporan harian"
-              title="Muat ulang"
-              onClick={() => {
-                if (!confirmDiscardDirty()) return;
-                setDrilldown(null);
-                void loadDaily();
-              }}
-              className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-brand-amber bg-white px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
-            >
-              <RefreshCw className={`h-4 w-4 ${loadingDaily ? 'animate-spin' : ''}`} />
-            </button>
-            <a
-              href={api.getCsvExportUrl(date)}
-              download={`laporan-${date}.csv`}
-              className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-brand-brown px-3.5 text-xs font-bold text-brand-cream hover:bg-brand-brown-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
-            >
-              <Download className="h-4 w-4" />
-              <span>Export CSV</span>
-            </a>
-            <button
-              type="button"
-              onClick={() => void handleSendDailyEmail()}
-              disabled={!emailStatus?.can_send || sendingEmail}
-              title={
-                emailStatus?.reason ??
-                'Kirim laporan PDF & analisa harian tanggal ini ke email penerima'
-              }
-              className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-brand-orange px-3.5 text-xs font-bold text-white shadow-sm transition hover:bg-brand-orange-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              <Mail className="h-4 w-4" />
-              <span>{sendingEmail ? 'Mengirim...' : 'Kirim Email Sekarang'}</span>
-            </button>
+            </div>
           </div>
         )}
       </div>
@@ -496,8 +579,8 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
           </div>
         ) : (
           <div className="space-y-4">
-            {/* Revenue, Expenses & Net Profit KPI Cards */}
-            <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+            {/* Revenue, Expenses & Net Profit KPI Cards (Compact Balanced 2x3 Mobile -> 3x2 Tablet -> 6 Desktop) */}
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 sm:gap-3 lg:grid-cols-6">
               <button
                 type="button"
                 onClick={() => {
@@ -510,16 +593,16 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                     emptyText: 'Belum ada nota lunas pada tanggal ini.',
                   });
                 }}
-                className="group rounded-2xl border border-emerald-200 bg-white p-4 text-left shadow-sm transition hover:border-emerald-400 hover:shadow-md active:scale-[0.99]"
+                className="group rounded-2xl border border-emerald-200 bg-white p-3 text-left shadow-sm transition hover:border-emerald-400 hover:shadow-md active:scale-[0.99] sm:p-4"
               >
                 <div className="flex items-center justify-between gap-1">
-                  <p className="text-xs font-semibold text-brand-brown/65">Pendapatan Lunas</p>
-                  <ChevronRight className="h-3.5 w-3.5 text-emerald-600/60 transition group-hover:translate-x-0.5" />
+                  <p className="text-[11px] font-semibold text-brand-brown/75 sm:text-xs">Pendapatan Lunas</p>
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-emerald-600/60 transition group-hover:translate-x-0.5" />
                 </div>
-                <p className="mt-1 text-lg font-extrabold text-emerald-700 sm:text-xl">
+                <p className="mt-1 text-base font-extrabold tabular-nums text-emerald-700 sm:text-lg">
                   {formatRupiah(report.revenue.paid_total)}
                 </p>
-                <p className="mt-0.5 text-[11px] text-brand-brown/60">
+                <p className="mt-0.5 text-[11px] tabular-nums text-brand-brown/65">
                   {report.revenue.paid_count} nota • {report.revenue.total_portions_sold} porsi
                 </p>
               </button>
@@ -534,16 +617,16 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                     expenses: report.expenses,
                   })
                 }
-                className="group rounded-2xl border border-rose-200 bg-white p-4 text-left shadow-sm transition hover:border-rose-400 hover:shadow-md active:scale-[0.99]"
+                className="group rounded-2xl border border-rose-200 bg-white p-3 text-left shadow-sm transition hover:border-rose-400 hover:shadow-md active:scale-[0.99] sm:p-4"
               >
                 <div className="flex items-center justify-between gap-1">
-                  <p className="text-xs font-semibold text-brand-brown/65">Pengeluaran Harian</p>
-                  <ChevronRight className="h-3.5 w-3.5 text-rose-600/60 transition group-hover:translate-x-0.5" />
+                  <p className="text-[11px] font-semibold text-brand-brown/75 sm:text-xs">Pengeluaran Harian</p>
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-rose-600/60 transition group-hover:translate-x-0.5" />
                 </div>
-                <p className="mt-1 text-lg font-extrabold text-rose-700 sm:text-xl">
+                <p className="mt-1 text-base font-extrabold tabular-nums text-rose-700 sm:text-lg">
                   {formatRupiah(report.revenue.total_expenses)}
                 </p>
-                <p className="mt-0.5 text-[11px] text-brand-brown/60">
+                <p className="mt-0.5 text-[11px] tabular-nums text-brand-brown/65">
                   {report.expenses.length} catatan biaya
                 </p>
               </button>
@@ -563,45 +646,45 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                     expenses: report.expenses,
                   });
                 }}
-                className="group rounded-2xl border border-brand-orange/40 bg-brand-cream-deep/60 p-4 text-left shadow-sm transition hover:border-brand-orange hover:shadow-md active:scale-[0.99]"
+                className="group rounded-2xl border border-brand-orange/40 bg-brand-cream-deep/60 p-3 text-left shadow-sm transition hover:border-brand-orange hover:shadow-md active:scale-[0.99] sm:p-4"
               >
                 <div className="flex items-center justify-between gap-1">
-                  <p className="text-xs font-bold text-brand-brown">Arus Kas Bersih</p>
-                  <ChevronRight className="h-3.5 w-3.5 text-brand-brown/60 transition group-hover:translate-x-0.5" />
+                  <p className="text-[11px] font-bold text-brand-brown sm:text-xs">Arus Kas Bersih</p>
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-brand-brown/60 transition group-hover:translate-x-0.5" />
                 </div>
                 <p
-                  className={`mt-1 text-lg font-extrabold sm:text-xl ${
+                  className={`mt-1 text-base font-extrabold tabular-nums sm:text-lg ${
                     report.revenue.net_profit >= 0 ? 'text-brand-brown' : 'text-rose-700'
                   }`}
                 >
                   {formatRupiah(report.revenue.net_profit)}
                 </p>
-                <p className="mt-0.5 text-[11px] text-brand-brown/65">
-                  Lunas − Pengeluaran
+                <p className="mt-0.5 text-[11px] tabular-nums text-brand-brown/70">
+                  Lunas − Biaya
                   {report.revenue.total_discounts > 0
                     ? ` • Diskon ${formatRupiah(report.revenue.total_discounts)}`
                     : ''}
                 </p>
               </button>
 
-              <div className="rounded-2xl border border-emerald-200 bg-emerald-50/40 p-4 shadow-sm">
-                <p className="text-xs font-bold text-emerald-900">Untung Penjualan</p>
+              <div className="rounded-2xl border border-emerald-200 bg-emerald-50/40 p-3 shadow-sm sm:p-4">
+                <p className="text-[11px] font-bold text-emerald-900 sm:text-xs">Untung Penjualan</p>
                 <p
-                  className={`mt-1 text-lg font-extrabold sm:text-xl ${
+                  className={`mt-1 text-base font-extrabold tabular-nums sm:text-lg ${
                     report.revenue.sales_profit >= 0 ? 'text-emerald-700' : 'text-rose-700'
                   }`}
                 >
                   {formatRupiah(report.revenue.sales_profit)}
                 </p>
-                <p className="mt-0.5 text-[11px] text-brand-brown/75">
+                <p className="mt-0.5 text-[11px] tabular-nums text-brand-brown/75">
                   Modal {formatRupiah(report.revenue.total_cost)}
                   {report.revenue.paid_total > 0
                     ? ` • Margin ${((report.revenue.sales_profit / report.revenue.paid_total) * 100).toFixed(1)}%`
                     : ''}
                 </p>
                 {report.revenue.unset_cost_qty > 0 && (
-                  <p className="mt-1 text-[11px] font-semibold text-amber-800">
-                    Ada {report.revenue.unset_cost_qty} porsi ({report.revenue.unset_cost_menu_count} menu) yang modalnya belum diisi
+                  <p className="mt-1 text-[10px] font-semibold text-amber-800 sm:text-[11px]">
+                    {report.revenue.unset_cost_qty} porsi ({report.revenue.unset_cost_menu_count} menu) belum isi modal
                   </p>
                 )}
               </div>
@@ -618,16 +701,16 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                     emptyText: 'Tidak ada nota belum bayar pada tanggal ini.',
                   });
                 }}
-                className="group rounded-2xl border border-brand-amber-soft bg-white p-4 text-left shadow-sm transition hover:border-amber-400 hover:shadow-md active:scale-[0.99]"
+                className="group rounded-2xl border border-brand-amber-soft bg-white p-3 text-left shadow-sm transition hover:border-amber-400 hover:shadow-md active:scale-[0.99] sm:p-4"
               >
                 <div className="flex items-center justify-between gap-1">
-                  <p className="text-xs font-semibold text-brand-brown/65">Belum Bayar</p>
-                  <ChevronRight className="h-3.5 w-3.5 text-amber-600/60 transition group-hover:translate-x-0.5" />
+                  <p className="text-[11px] font-semibold text-brand-brown/75 sm:text-xs">Belum Bayar</p>
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-amber-600/60 transition group-hover:translate-x-0.5" />
                 </div>
-                <p className="mt-1 text-lg font-extrabold text-amber-700 sm:text-xl">
+                <p className="mt-1 text-base font-extrabold tabular-nums text-amber-700 sm:text-lg">
                   {formatRupiah(report.revenue.unpaid_total)}
                 </p>
-                <p className="mt-0.5 text-[11px] text-brand-brown/60">
+                <p className="mt-0.5 text-[11px] tabular-nums text-brand-brown/65">
                   {report.revenue.unpaid_count} nota
                 </p>
               </button>
@@ -644,21 +727,98 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                     emptyText: 'Tidak ada nota dibatalkan pada tanggal ini.',
                   });
                 }}
-                className="group col-span-2 rounded-2xl border border-brand-amber-soft bg-white p-4 text-left shadow-sm transition hover:border-stone-400 hover:shadow-md active:scale-[0.99] lg:col-span-1"
+                className="group rounded-2xl border border-brand-amber-soft bg-white p-3 text-left shadow-sm transition hover:border-stone-400 hover:shadow-md active:scale-[0.99] sm:p-4"
               >
                 <div className="flex items-center justify-between gap-1">
-                  <p className="text-xs font-semibold text-brand-brown/65">Dibatalkan (Void)</p>
-                  <ChevronRight className="h-3.5 w-3.5 text-stone-500/70 transition group-hover:translate-x-0.5" />
+                  <p className="text-[11px] font-semibold text-brand-brown/75 sm:text-xs">Dibatalkan</p>
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-stone-500/70 transition group-hover:translate-x-0.5" />
                 </div>
-                <p className="mt-1 text-lg font-extrabold text-stone-600 sm:text-xl">
+                <p className="mt-1 text-base font-extrabold tabular-nums text-stone-600 sm:text-lg">
                   {formatRupiah(report.revenue.voided_total)}
                 </p>
-                <p className="mt-0.5 text-[11px] text-brand-brown/60">
+                <p className="mt-0.5 text-[11px] tabular-nums text-brand-brown/65">
                   {report.revenue.voided_count} nota
                 </p>
               </button>
             </div>
 
+            {/* Sticky Daily Sub-Tab Switcher */}
+            <div className="sticky top-0 z-20 -mx-1 bg-brand-cream/95 px-1 py-1.5 backdrop-blur-sm">
+              <div
+                role="tablist"
+                aria-label="Bagian laporan harian"
+                className="grid grid-cols-3 gap-1 rounded-xl border border-brand-amber-soft bg-white p-1 shadow-sm"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={dailySubTab === 'summary'}
+                  onClick={() => setDailySubTab('summary')}
+                  className={`inline-flex min-h-[44px] items-center justify-center rounded-lg px-2 text-xs font-bold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange sm:min-h-[38px] ${
+                    dailySubTab === 'summary'
+                      ? 'bg-brand-orange-dark text-white'
+                      : 'text-brand-brown/80 hover:bg-brand-cream'
+                  }`}
+                >
+                  Bayar &amp; Channel
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={dailySubTab === 'menu'}
+                  onClick={() => setDailySubTab('menu')}
+                  className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-bold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange sm:min-h-[38px] ${
+                    dailySubTab === 'menu'
+                      ? 'bg-brand-orange-dark text-white'
+                      : 'text-brand-brown/80 hover:bg-brand-cream'
+                  }`}
+                >
+                  <span>Menu</span>
+                  <span
+                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-extrabold tabular-nums ${
+                      dailySubTab === 'menu'
+                        ? 'bg-white/20 text-white'
+                        : 'bg-brand-cream-deep text-brand-brown'
+                    }`}
+                  >
+                    {report.sales_by_menu.length}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={dailySubTab === 'stock'}
+                  onClick={() => setDailySubTab('stock')}
+                  className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-2 text-xs font-bold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange sm:min-h-[38px] ${
+                    dailySubTab === 'stock'
+                      ? 'bg-brand-orange-dark text-white'
+                      : 'text-brand-brown/80 hover:bg-brand-cream'
+                  }`}
+                >
+                  <span>Stok</span>
+                  <span
+                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-extrabold tabular-nums ${
+                      dailySubTab === 'stock'
+                        ? 'bg-white/20 text-white'
+                        : stockVarianceCount > 0
+                          ? 'bg-amber-100 text-amber-800'
+                          : 'bg-brand-cream-deep text-brand-brown'
+                    }`}
+                  >
+                    {report.stock_reconciliation.length}
+                  </span>
+                  {dirty && (
+                    <span
+                      className="h-2 w-2 rounded-full bg-amber-400"
+                      title="Ada perubahan opname belum disimpan"
+                    />
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {dailySubTab === 'summary' && (
+              <div className="space-y-4">
             {/* Payment Method Breakdown (Cash Drawer vs QRIS vs Delivery/Other) */}
             <div className="rounded-2xl border border-brand-amber-soft bg-white p-4 shadow-sm">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -961,7 +1121,11 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                 </div>
               )}
             </div>
+              </div>
+            )}
 
+            {dailySubTab === 'stock' && (
+              <div className="space-y-4">
             {/* Stock Reconciliation per Stock Item */}
             <div className="rounded-2xl border border-brand-amber-soft bg-white p-4 shadow-sm">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -1019,9 +1183,60 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                 </p>
               ) : (
                 <>
+                  <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center">
+                    <div className="relative flex-1">
+                      <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-brand-brown/50" />
+                      <input
+                        type="text"
+                        aria-label="Cari item stok opname"
+                        value={dailyStockSearch}
+                        onChange={(e) => setDailyStockSearch(e.target.value)}
+                        placeholder="Cari nama stok atau satuan..."
+                        className="h-10 w-full rounded-xl border border-brand-amber-soft bg-brand-cream/30 pl-9 pr-8 text-xs text-brand-brown placeholder:text-brand-brown/50 focus:border-brand-orange focus:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+                      />
+                      {dailyStockSearch && (
+                        <button
+                          type="button"
+                          aria-label="Hapus pencarian stok opname"
+                          onClick={() => setDailyStockSearch('')}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1 text-brand-brown/50 hover:bg-brand-cream hover:text-brand-brown"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      aria-pressed={onlyVarianceStocks}
+                      onClick={() => setOnlyVarianceStocks((v) => !v)}
+                      className={`inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-bold tabular-nums transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange ${
+                        onlyVarianceStocks
+                          ? 'border-amber-500 bg-amber-500 text-white'
+                          : 'border-brand-amber-soft bg-white text-brand-brown hover:bg-brand-cream'
+                      }`}
+                    >
+                      <span>Hanya ada selisih ({stockVarianceCount})</span>
+                    </button>
+                  </div>
+                  {filteredDailyStocks.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-brand-amber-soft py-6 text-center text-xs text-brand-brown/75">
+                      <p>Tidak ada item stok yang cocok dengan filter saat ini.</p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDailyStockSearch('');
+                          setOnlyVarianceStocks(false);
+                        }}
+                        className="mt-2 inline-flex h-8 items-center rounded-lg border border-brand-amber-soft bg-white px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream"
+                      >
+                        Reset Filter
+                      </button>
+                    </div>
+                  ) : (
+                    <>
                   {/* Mobile Stacked Opname Cards (< md) */}
                   <div className="space-y-2.5 md:hidden">
-                    {report.stock_reconciliation.map((row) => {
+                    {filteredDailyStocks.map((row) => {
                       const d = drafts[row.stock_item_id];
                       const raw = d?.physical ?? '';
                       const parsed = parseNonNegativeInt(raw);
@@ -1135,7 +1350,7 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-brand-amber-soft/40">
-                        {report.stock_reconciliation.map((row) => {
+                        {filteredDailyStocks.map((row) => {
                           const d = drafts[row.stock_item_id];
                           const raw = d?.physical ?? '';
                           const parsed = parseNonNegativeInt(raw);
@@ -1217,9 +1432,13 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                       </tbody>
                     </table>
                   </div>
+                    </>
+                  )}
                 </>
               )}
             </div>
+              </div>
+            )}
 
             {/* Sticky Unsaved Opname Bar */}
             {dirty && !isDayClosed && (
@@ -1251,27 +1470,73 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
             )}
 
             {/* Menu Sales Table */}
-            {report.sales_by_menu.length > 0 && (
+            {dailySubTab === 'menu' && (
               <div className="rounded-2xl border border-brand-amber-soft bg-white p-4 shadow-sm">
-                <div className="mb-3 flex items-center justify-between gap-2">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-sm font-extrabold text-brand-brown">
                     Rincian Penjualan per Menu
                   </h3>
                   <span className="text-[11px] text-brand-brown/70">Klik atau tekan Enter untuk detail nota</span>
                 </div>
-                <div className="overflow-x-auto">
-                  <table className="min-w-full divide-y divide-brand-amber-soft/60 text-left text-xs tabular-nums">
-                    <thead className="bg-brand-cream text-[11px] font-bold uppercase text-brand-brown/80">
-                      <tr>
-                        <th className="px-3 py-2">Menu</th>
-                        <th className="px-3 py-2 text-right">Terjual</th>
-                        <th className="px-3 py-2 text-right">Omzet Total</th>
-                        <th className="px-3 py-2 text-right">Modal (Lunas)</th>
-                        <th className="px-3 py-2 text-right">Untung (Lunas)</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-brand-amber-soft/40">
-                      {report.sales_by_menu.map((m) => {
+                {report.sales_by_menu.length === 0 ? (
+                  <p className="rounded-xl border border-dashed border-brand-amber-soft py-6 text-center text-xs text-brand-brown/75">
+                    Belum ada penjualan menu pada tanggal {report.business_date}.
+                  </p>
+                ) : (
+                  <>
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                      <div className="relative min-w-[200px] flex-1">
+                        <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-brand-brown/50" />
+                        <input
+                          type="text"
+                          aria-label="Cari penjualan per menu"
+                          value={dailyMenuSearch}
+                          onChange={(e) => setDailyMenuSearch(e.target.value)}
+                          placeholder="Cari nama menu..."
+                          className="h-10 w-full rounded-xl border border-brand-amber-soft bg-brand-cream/30 pl-9 pr-8 text-xs text-brand-brown placeholder:text-brand-brown/50 focus:border-brand-orange focus:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+                        />
+                        {dailyMenuSearch && (
+                          <button
+                            type="button"
+                            aria-label="Hapus pencarian menu"
+                            onClick={() => setDailyMenuSearch('')}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1 text-brand-brown/50 hover:bg-brand-cream hover:text-brand-brown"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                      {dailyMenuSearch.trim() !== '' && (
+                        <span className="text-xs font-semibold tabular-nums text-brand-brown/70">
+                          Menampilkan {filteredDailyMenus.length} dari {report.sales_by_menu.length} menu
+                        </span>
+                      )}
+                    </div>
+                    {filteredDailyMenus.length === 0 ? (
+                      <div className="rounded-xl border border-dashed border-brand-amber-soft py-6 text-center text-xs text-brand-brown/75">
+                        <p>Tidak ada menu yang cocok dengan "{dailyMenuSearch}".</p>
+                        <button
+                          type="button"
+                          onClick={() => setDailyMenuSearch('')}
+                          className="mt-2 inline-flex h-8 items-center rounded-lg border border-brand-amber-soft bg-white px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream"
+                        >
+                          Reset Pencarian
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <table className="min-w-full divide-y divide-brand-amber-soft/60 text-left text-xs tabular-nums">
+                          <thead className="bg-brand-cream text-[11px] font-bold uppercase text-brand-brown/80">
+                            <tr>
+                              <th className="px-3 py-2">Menu</th>
+                              <th className="px-3 py-2 text-right">Terjual</th>
+                              <th className="px-3 py-2 text-right">Omzet Total</th>
+                              <th className="px-3 py-2 text-right">Modal (Lunas)</th>
+                              <th className="px-3 py-2 text-right">Untung (Lunas)</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-brand-amber-soft/40">
+                            {filteredDailyMenus.map((m) => {
                         const openMenuDrilldown = () => {
                           const menuOrders = dailyOrders.filter(
                             (o) =>
@@ -1333,71 +1598,153 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                           </tr>
                         );
                       })}
-                    </tbody>
-                  </table>
-                </div>
-                {(report.revenue.total_discounts > 0 || report.revenue.unset_cost_qty > 0) && (
-                  <p className="mt-2 text-[11px] text-brand-brown/65">
-                    {report.revenue.total_discounts > 0
-                      ? 'Catatan: Untung per menu dihitung sebelum diskon promo/voucher di tingkat nota. '
-                      : ''}
-                    {report.revenue.unset_cost_qty > 0
-                      ? 'Tanda (*) berarti ada porsi lunas yang modalnya belum diisi.'
-                      : ''}
-                  </p>
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                    {(report.revenue.total_discounts > 0 || report.revenue.unset_cost_qty > 0) && (
+                      <p className="mt-2 text-[11px] text-brand-brown/65">
+                        {report.revenue.total_discounts > 0
+                          ? 'Catatan: Untung per menu dihitung sebelum diskon promo/voucher di tingkat nota. '
+                          : ''}
+                        {report.revenue.unset_cost_qty > 0
+                          ? 'Tanda (*) berarti ada porsi lunas yang modalnya belum diisi.'
+                          : ''}
+                      </p>
+                    )}
+                  </>
                 )}
               </div>
             )}
 
+            {dailySubTab === 'stock' && (
+            <>
             {/* Stock Movements Collapsible */}
-            <div className="rounded-2xl border border-brand-amber-soft bg-white p-4 shadow-sm">
+            <div className="overflow-hidden rounded-2xl border border-brand-amber-soft bg-white shadow-sm">
               <button
                 type="button"
                 onClick={() => setShowMovements((v) => !v)}
-                className="flex w-full items-center justify-between text-left"
+                className="flex w-full items-center justify-between p-4 text-left"
               >
                 <span className="inline-flex items-center gap-2 text-sm font-extrabold text-brand-brown">
                   <History className="h-4 w-4 text-brand-orange" />
-                  Log Mutasi Stok ({movements.length})
+                  Log Mutasi Stok (<span className="tabular-nums">{movementsTotal}</span>)
                 </span>
                 <span className="text-xs font-bold text-brand-orange">
                   {showMovements ? 'Sembunyikan' : 'Tampilkan'}
                 </span>
               </button>
               {showMovements && (
-                movements.length === 0 ? (
-                  <p className="mt-3 py-4 text-center text-xs text-brand-brown/75">
-                    Belum ada mutasi stok tercatat pada tanggal ini.
-                  </p>
-                ) : (
-                  <div className="mt-3 max-h-72 overflow-y-auto divide-y divide-brand-amber-soft/40 text-xs">
-                    {movements.map((mv) => (
-                      <div key={mv.id} className="flex items-center justify-between gap-2 py-2">
-                        <div>
-                          <span className="font-bold text-brand-brown">{mv.stock_name}</span>
-                          <span className="ml-2 rounded bg-brand-cream-deep px-1.5 py-0.5 text-[10px] font-bold">
-                            {movementLabel(mv.movement_type)}
-                          </span>
-                          <p className="text-[11px] text-brand-brown/75">
-                            {formatTime(mv.created_at)} • {mv.note}
-                          </p>
-                        </div>
-                        <div className="text-right font-mono tabular-nums">
-                          <span
-                            className={`font-bold ${
-                              mv.qty_delta >= 0 ? 'text-emerald-700' : 'text-rose-700'
-                            }`}
-                          >
-                            {mv.qty_delta >= 0 ? `+${mv.qty_delta}` : mv.qty_delta}
-                          </span>
-                          <p className="text-[10px] text-brand-brown/75">Sisa: {mv.stock_after}</p>
-                        </div>
-                      </div>
-                    ))}
+                <div>
+                  <div className="flex flex-wrap items-center gap-2 border-y border-brand-amber-soft/60 bg-brand-cream/40 px-4 py-2.5">
+                    <div className="relative min-w-[180px] flex-1">
+                      <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-brand-brown/50" />
+                      <input
+                        type="text"
+                        aria-label="Cari log mutasi stok"
+                        value={movementQuery}
+                        onChange={(e) => {
+                          setMovementQuery(e.target.value);
+                          setMovementsPage(1);
+                        }}
+                        placeholder="Cari nama stok atau catatan..."
+                        className="h-10 w-full rounded-xl border border-brand-amber-soft bg-white pl-9 pr-8 text-xs text-brand-brown placeholder:text-brand-brown/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+                      />
+                      {movementQuery && (
+                        <button
+                          type="button"
+                          aria-label="Hapus pencarian mutasi stok"
+                          onClick={() => {
+                            setMovementQuery('');
+                            setMovementsPage(1);
+                          }}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1 text-brand-brown/50 hover:bg-brand-cream hover:text-brand-brown"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                    <select
+                      aria-label="Filter jenis mutasi stok"
+                      value={movementType}
+                      onChange={(e) => {
+                        setMovementType(e.target.value);
+                        setMovementsPage(1);
+                      }}
+                      className="h-10 rounded-xl border border-brand-amber-soft bg-white px-3 text-xs font-semibold text-brand-brown focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
+                    >
+                      <option value="">Semua Jenis</option>
+                      <option value="OPENING">Stok Awal</option>
+                      <option value="RESTOCK">Restock</option>
+                      <option value="SALE">Penjualan</option>
+                      <option value="EDIT_ORDER">Edit Nota</option>
+                      <option value="VOID_RETURN">Void Nota</option>
+                      <option value="OPNAME">Opname</option>
+                      <option value="RESET_DAY">Reset Hari</option>
+                    </select>
                   </div>
-                )
+                  {movements.length === 0 ? (
+                    <div className="px-4 py-6 text-center text-xs text-brand-brown/75">
+                      {movementQuery || movementType ? (
+                        <div className="flex flex-col items-center gap-2">
+                          <span>Tidak ada mutasi stok yang cocok dengan filter saat ini.</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMovementQuery('');
+                              setMovementType('');
+                              setMovementsPage(1);
+                            }}
+                            className="inline-flex h-8 items-center rounded-lg border border-brand-amber-soft bg-white px-3 text-xs font-bold text-brand-brown hover:bg-brand-cream"
+                          >
+                            Reset Filter
+                          </button>
+                        </div>
+                      ) : (
+                        'Belum ada mutasi stok tercatat pada tanggal ini.'
+                      )}
+                    </div>
+                  ) : (
+                    <div className={`divide-y divide-brand-amber-soft/40 px-4 text-xs transition-opacity duration-150 ${loadingMovements ? 'opacity-60' : ''}`}>
+                      {movements.map((mv) => (
+                        <div key={mv.id} className="flex items-center justify-between gap-2 py-2.5">
+                          <div>
+                            <span className="font-bold text-brand-brown">{mv.stock_name}</span>
+                            <span className="ml-2 rounded bg-brand-cream-deep px-1.5 py-0.5 text-[10px] font-bold">
+                              {movementLabel(mv.movement_type)}
+                            </span>
+                            <p className="text-[11px] text-brand-brown/75">
+                              {formatTime(mv.created_at)} • {mv.note}
+                            </p>
+                          </div>
+                          <div className="text-right font-mono tabular-nums">
+                            <span
+                              className={`font-bold ${
+                                mv.qty_delta >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                              }`}
+                            >
+                              {mv.qty_delta >= 0 ? `+${mv.qty_delta}` : mv.qty_delta}
+                            </span>
+                            <p className="text-[10px] text-brand-brown/75">Sisa: {mv.stock_after}</p>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <PaginationBar
+                    page={movementsPage}
+                    totalPages={movementsTotalPages}
+                    total={movementsTotal}
+                    limit={20}
+                    loading={loadingMovements}
+                    onPageChange={setMovementsPage}
+                    className="border-brand-amber-soft/60 bg-brand-cream/40"
+                  />
+                </div>
               )}
             </div>
+            </>
+            )}
           </div>
         ))}
 
@@ -1469,8 +1816,41 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
               </button>
             </div>
           ) : (
-            <div className="space-y-6">
+            <div className="space-y-4">
+              {/* Sticky Analytics Sub-Tab Switcher */}
+              <div className="sticky top-0 z-20 -mx-1 bg-brand-cream/95 px-1 py-1.5 backdrop-blur-sm">
+                <div
+                  role="tablist"
+                  aria-label="Bagian analitik performa"
+                  className="grid grid-cols-3 gap-1 rounded-xl border border-brand-amber-soft bg-white p-1 shadow-sm"
+                >
+                  {(
+                    [
+                      { key: 'finance', label: 'Keuangan' },
+                      { key: 'patterns', label: 'Pola & Menu' },
+                      { key: 'ops', label: 'Operasional' },
+                    ] as Array<{ key: AnalyticsSubTab; label: string }>
+                  ).map((st) => (
+                    <button
+                      key={st.key}
+                      type="button"
+                      role="tab"
+                      aria-selected={analyticsSubTab === st.key}
+                      onClick={() => setAnalyticsSubTab(st.key)}
+                      className={`inline-flex min-h-[44px] items-center justify-center rounded-lg px-2 text-xs font-bold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange sm:min-h-[38px] ${
+                        analyticsSubTab === st.key
+                          ? 'bg-brand-orange-dark text-white'
+                          : 'text-brand-brown/80 hover:bg-brand-cream'
+                      }`}
+                    >
+                      {st.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               {/* Group 1: Ringkasan & Tren Keuangan */}
+              {analyticsSubTab === 'finance' && (
               <section className="space-y-3">
                 <h2 className="text-sm font-extrabold tracking-tight text-brand-brown">
                   Ringkasan &amp; Tren Keuangan ({analytics.from_date} – {analytics.to_date})
@@ -1704,7 +2084,11 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                             type="button"
                             onClick={() => {
                               setDate(d.business_date);
+                              setDailySubTab('summary');
+                              setMovementsPage(1);
+                              setDrilldown(null);
                               setTab('daily');
+                              window.scrollTo({ top: 0, behavior: 'smooth' });
                             }}
                             className="block w-full rounded-xl border border-brand-amber-soft/60 bg-brand-cream/40 p-3 text-left text-xs transition hover:border-brand-orange hover:bg-brand-cream/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-orange"
                           >
@@ -1750,8 +2134,10 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                   )}
                 </div>
               </section>
+              )}
 
               {/* Group 2: Pola Ramai & Performa Menu */}
+              {analyticsSubTab === 'patterns' && (
               <section className="space-y-3">
                 <h2 className="text-sm font-extrabold tracking-tight text-brand-brown">
                   Pola Ramai &amp; Performa Menu
@@ -1889,8 +2275,10 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                   </div>
                 </div>
               </section>
+              )}
 
               {/* Group 3: Operasional & Stok */}
+              {analyticsSubTab === 'ops' && (
               <section className="space-y-3">
                 <h2 className="text-sm font-extrabold tracking-tight text-brand-brown">
                   Operasional &amp; Stok
@@ -1988,6 +2376,7 @@ export function DailyReportPage({ storeStatus, onToast }: DailyReportPageProps) 
                   </div>
                 )}
               </section>
+              )}
             </div>
           )}
         </div>

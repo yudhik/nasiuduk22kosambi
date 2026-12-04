@@ -2,6 +2,7 @@ import type {
   AdminUser,
   AnalyticsPreset,
   AuthEventLog,
+  AuthRetentionPolicy,
   AuthUser,
   CreateMenuPayload,
   CreateOrderPayload,
@@ -13,6 +14,7 @@ import type {
   MenuCostsResponse,
   MenuItem,
   OrderDetail,
+  PaginatedResponse,
   PaymentSettings,
   PayOrderPayload,
   PerformanceAnalyticsResponse,
@@ -143,17 +145,41 @@ export const api = {
       method: 'POST',
     }),
 
-  adminListSessions: (userId?: number, limit = 150) => {
-    const params = new URLSearchParams({ limit: String(limit) });
-    if (userId) params.set('user_id', String(userId));
-    return request<UserSessionLog[]>(`/api/admin/sessions?${params.toString()}`);
+  adminListSessions: (
+    opts?: { userId?: number; status?: string; q?: string; page?: number; limit?: number },
+    signal?: AbortSignal
+  ) => {
+    const params = new URLSearchParams({
+      page: String(opts?.page ?? 1),
+      limit: String(opts?.limit ?? 20),
+    });
+    if (opts?.userId) params.set('user_id', String(opts.userId));
+    if (opts?.status) params.set('status', opts.status);
+    if (opts?.q?.trim()) params.set('q', opts.q.trim());
+    return request<PaginatedResponse<UserSessionLog>>(
+      `/api/admin/sessions?${params.toString()}`,
+      { signal }
+    );
   },
 
-  adminListAuthEvents: (userId?: number, limit = 150) => {
-    const params = new URLSearchParams({ limit: String(limit) });
-    if (userId) params.set('user_id', String(userId));
-    return request<AuthEventLog[]>(`/api/admin/auth-events?${params.toString()}`);
+  adminListAuthEvents: (
+    opts?: { userId?: number; eventType?: string; q?: string; page?: number; limit?: number },
+    signal?: AbortSignal
+  ) => {
+    const params = new URLSearchParams({
+      page: String(opts?.page ?? 1),
+      limit: String(opts?.limit ?? 20),
+    });
+    if (opts?.userId) params.set('user_id', String(opts.userId));
+    if (opts?.eventType) params.set('event_type', opts.eventType);
+    if (opts?.q?.trim()) params.set('q', opts.q.trim());
+    return request<PaginatedResponse<AuthEventLog>>(
+      `/api/admin/auth-events?${params.toString()}`,
+      { signal }
+    );
   },
+
+  adminGetAuthRetention: () => request<AuthRetentionPolicy>('/api/admin/auth-retention'),
 
   // Receipt Header / Footer Settings
   getReceiptSettings: () => request<ReceiptSettings>('/api/receipt-settings'),
@@ -474,8 +500,23 @@ export const api = {
       body: JSON.stringify({ business_date, entries }),
     }),
 
-  listStockMovements: (date: string) =>
-    request<StockMovement[]>(`/api/reports/movements?date=${encodeURIComponent(date)}`),
+  listStockMovements: (
+    date: string,
+    opts?: { movementType?: string; q?: string; page?: number; limit?: number },
+    signal?: AbortSignal
+  ) => {
+    const params = new URLSearchParams({
+      date,
+      page: String(opts?.page ?? 1),
+      limit: String(opts?.limit ?? 20),
+    });
+    if (opts?.movementType) params.set('movement_type', opts.movementType);
+    if (opts?.q?.trim()) params.set('q', opts.q.trim());
+    return request<PaginatedResponse<StockMovement>>(
+      `/api/reports/movements?${params.toString()}`,
+      { signal }
+    );
+  },
 
   getCsvExportUrl: (date: string) =>
     `/api/reports/daily/export.csv?date=${encodeURIComponent(date)}`,
@@ -505,10 +546,22 @@ export const api = {
       method: 'POST',
     }),
 
-  adminListEmailReportLogs: (limit = 30) =>
-    request<import('../types').EmailReportLogItem[]>(
-      `/api/admin/email-report-logs?limit=${encodeURIComponent(String(limit))}`
-    ),
+  adminListEmailReportLogs: (
+    opts?: { status?: string; triggerType?: string; q?: string; page?: number; limit?: number },
+    signal?: AbortSignal
+  ) => {
+    const params = new URLSearchParams({
+      page: String(opts?.page ?? 1),
+      limit: String(opts?.limit ?? 20),
+    });
+    if (opts?.status) params.set('status', opts.status);
+    if (opts?.triggerType) params.set('trigger_type', opts.triggerType);
+    if (opts?.q?.trim()) params.set('q', opts.q.trim());
+    return request<PaginatedResponse<import('../types').EmailReportLogItem>>(
+      `/api/admin/email-report-logs?${params.toString()}`,
+      { signal }
+    );
+  },
 
   getPerformanceAnalytics: (preset: AnalyticsPreset, from?: string, to?: string) => {
     const params = new URLSearchParams({ preset });

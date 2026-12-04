@@ -34,6 +34,8 @@ fn test_auth_config(max_failed_attempts: i64, lockout_minutes: i64) -> AuthConfi
         lockout_minutes,
         session_ttl_hours: 12,
         cookie_secure: false,
+        session_retention_days: 30,
+        auth_events_retention_days: 30,
     }
 }
 
@@ -723,7 +725,8 @@ async fn test_unified_login_rbac_paid_void_rules_and_session_timestamps() {
         None,
     )
     .await;
-    let sessions: Vec<UserSessionLog> = serde_json::from_value(sess_val).unwrap();
+    let sessions: Vec<UserSessionLog> = serde_json::from_value(sess_val["items"].clone()).unwrap();
+    assert!(sess_val["total"].as_i64().unwrap() >= 1);
     assert_eq!(sessions[0].status, "LOGGED_OUT");
 }
 
@@ -1996,7 +1999,7 @@ async fn test_quota_promotions_and_receipt_promo_section() {
     let channels: Vec<SalesChannel> = serde_json::from_value(ch_val).unwrap();
     let regular_id = channels.iter().find(|c| c.code == "regular").unwrap().id;
 
-    let mut make_order = |qty: i64| {
+    let make_order = |qty: i64| {
         let app = app.clone();
         let cookie = cashier_cookie.clone();
         async move {
@@ -5047,7 +5050,8 @@ async fn daily_email_pdf_report_rbac_validation_and_scheduler_flow() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let logs: Vec<EmailReportLogItem> = serde_json::from_value(logs_val).unwrap();
+    let logs: Vec<EmailReportLogItem> = serde_json::from_value(logs_val["items"].clone()).unwrap();
+    assert!(logs_val["total"].as_i64().unwrap() >= 4);
     assert!(logs.len() >= 4);
 
     // 9. Exhaust MAX_SCHEDULED_ATTEMPTS (3) across midnight without duplicate 4th attempt
@@ -5141,4 +5145,292 @@ async fn daily_email_pdf_report_rbac_validation_and_scheduler_flow() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn auth_retention_policy_endpoint_and_pruning_flow() {
+    let mut cfg = test_auth_config(5, 15);
+    cfg.session_retention_days = 14;
+    cfg.auth_events_retention_days = 45;
+    let (app, pool) = setup_app_with_config(cfg.clone()).await;
+
+    let (st, _, admin_cookie_opt) =
+        login_request(&app, &cfg.admin_username, &cfg.admin_password).await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_cookie = admin_cookie_opt.unwrap();
+
+    // 1. Admin gets active retention policy
+    let (st, body, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/admin/auth-retention",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["session_retention_days"], 14);
+    assert_eq!(body["auth_events_retention_days"], 45);
+    assert_eq!(body["cleanup_interval_hours"], 6);
+
+    // 2. Non-admin (cashier) is forbidden
+    let (_, cashier_res, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        Some(&admin_cookie),
+        Some(json!({
+            "username": "kasir_ret",
+            "full_name": "Kasir Retensi",
+            "password": "Password123!",
+            "role": "cashier"
+        })),
+    )
+    .await;
+    let cashier_id = cashier_res["id"].as_i64().unwrap();
+    let (st, _, cashier_cookie_opt) = login_request(&app, "kasir_ret", "Password123!").await;
+    assert_eq!(st, StatusCode::OK);
+    let cashier_cookie = cashier_cookie_opt.unwrap();
+
+    let (st, _, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/admin/auth-retention",
+        Some(&cashier_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 3. Seed sessions & auth_events at distinct ages to verify independent retention & active safety
+    let now = chrono::Local::now();
+    let days_ago = |d: i64| (now - chrono::Duration::days(d)).to_rfc3339();
+    let days_ahead = |d: i64| (now + chrono::Duration::days(d)).to_rfc3339();
+
+    // Active unexpired session (must survive)
+    sqlx::query(
+        "INSERT INTO user_sessions (user_id, token_hash, login_at, logout_at, expires_at) VALUES (?, 'tok_active', ?, NULL, ?)",
+    )
+    .bind(cashier_id)
+    .bind(days_ago(20))
+    .bind(days_ahead(2))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Expired 20 days ago (> 14d -> deleted)
+    sqlx::query(
+        "INSERT INTO user_sessions (user_id, token_hash, login_at, logout_at, expires_at) VALUES (?, 'tok_exp_old', ?, NULL, ?)",
+    )
+    .bind(cashier_id)
+    .bind(days_ago(25))
+    .bind(days_ago(20))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Logged out 20 days ago even with future expires_at (> 14d -> deleted)
+    sqlx::query(
+        "INSERT INTO user_sessions (user_id, token_hash, login_at, logout_at, expires_at) VALUES (?, 'tok_out_old', ?, ?, ?)",
+    )
+    .bind(cashier_id)
+    .bind(days_ago(21))
+    .bind(days_ago(20))
+    .bind(days_ahead(5))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Expired 5 days ago (< 14d -> kept)
+    sqlx::query(
+        "INSERT INTO user_sessions (user_id, token_hash, login_at, logout_at, expires_at) VALUES (?, 'tok_exp_recent', ?, NULL, ?)",
+    )
+    .bind(cashier_id)
+    .bind(days_ago(6))
+    .bind(days_ago(5))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Auth events: 60 days old (> 45d -> deleted) & 20 days old (< 45d -> kept)
+    sqlx::query(
+        "INSERT INTO auth_events (user_id, username, event_type, detail, created_at) VALUES (?, 'kasir_ret', 'LOGIN_FAILED', 'old_60d', ?)",
+    )
+    .bind(cashier_id)
+    .bind(days_ago(60))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO auth_events (user_id, username, event_type, detail, created_at) VALUES (?, 'kasir_ret', 'LOGIN_FAILED', 'recent_20d', ?)",
+    )
+    .bind(cashier_id)
+    .bind(days_ago(20))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    nota_digital_backend::auth::prune_old_auth_records(&pool, 14, 45)
+        .await
+        .unwrap();
+
+    let remaining_tokens: Vec<(String,)> =
+        sqlx::query_as("SELECT token_hash FROM user_sessions WHERE token_hash LIKE 'tok_%'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let tokens: Vec<String> = remaining_tokens.into_iter().map(|r| r.0).collect();
+    assert!(tokens.contains(&"tok_active".to_string()));
+    assert!(tokens.contains(&"tok_exp_recent".to_string()));
+    assert!(!tokens.contains(&"tok_exp_old".to_string()));
+    assert!(!tokens.contains(&"tok_out_old".to_string()));
+
+    let remaining_events: Vec<(String,)> = sqlx::query_as(
+        "SELECT detail FROM auth_events WHERE detail IN ('old_60d', 'recent_20d')",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let event_details: Vec<String> = remaining_events.into_iter().map(|r| r.0).collect();
+    assert_eq!(event_details, vec!["recent_20d".to_string()]);
+}
+
+#[tokio::test]
+async fn paginated_log_endpoints_search_filter_and_escape_flow() {
+    let (app, pool, admin_cookie) = setup_app().await;
+
+    // 1. Seed users & extra sessions + auth_events (including literal '%' and '_' for LIKE escaping)
+    let (_, u_res, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        Some(&admin_cookie),
+        Some(json!({
+            "username": "kasir_pag",
+            "full_name": "Kasir Pagination",
+            "password": "Password123!",
+            "role": "cashier"
+        })),
+    )
+    .await;
+    let uid = u_res["id"].as_i64().unwrap();
+    let (st, _, k_cookie) = login_request(&app, "kasir_pag", "Password123!").await;
+    assert_eq!(st, StatusCode::OK);
+    let k_cookie = k_cookie.unwrap();
+    let _ = send_json_with_cookie(&app, Method::POST, "/api/auth/logout", Some(&k_cookie), None).await;
+    let (st, _, _) = login_request(&app, "kasir_pag", "Password123!").await;
+    assert_eq!(st, StatusCode::OK);
+    let _ = login_request(&app, "kasir_pag", "WrongPass!").await;
+
+    sqlx::query(
+        "INSERT INTO auth_events (user_id, username, event_type, detail, ip_address, created_at) VALUES (?, 'kasir_pag', 'LOGIN_FAILED', 'promo_50%_diskon', '10.0.0.1', '2026-12-04T01:00:00+07:00')",
+    )
+    .bind(uid)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Sessions pagination & status filter
+    let (st, s_p1, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/admin/sessions?page=1&limit=2",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(s_p1["page"], 1);
+    assert_eq!(s_p1["limit"], 2);
+    assert!(s_p1["total"].as_i64().unwrap() >= 3);
+    assert!(s_p1["total_pages"].as_i64().unwrap() >= 2);
+    assert_eq!(s_p1["items"].as_array().unwrap().len(), 2);
+
+    let (st, s_out, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/admin/sessions?status=LOGGED_OUT&q=kasir_pag",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(s_out["total"], 1);
+    assert_eq!(s_out["items"][0]["status"], "LOGGED_OUT");
+
+    // Auth events search with literal '%' wildcard escaping
+    let (st, ev_esc, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/admin/auth-events?event_type=LOGIN_FAILED&q=50%25_diskon",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ev_esc["total"], 1);
+    assert_eq!(ev_esc["items"][0]["detail"], "promo_50%_diskon");
+
+    // 2. Stock movements pagination & filter
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let (_, st_res, _) = send_json_with_cookie(
+        &app,
+        Method::POST,
+        "/api/stocks",
+        Some(&admin_cookie),
+        Some(json!({ "name": "Ayam Goreng Pag", "unit": "potong" })),
+    )
+    .await;
+    let stock_id = st_res["id"].as_i64().unwrap();
+    for i in 1..=3 {
+        sqlx::query(
+            "INSERT INTO stock_item_movements (business_date, stock_item_id, movement_type, qty_delta, stock_after, note, created_at) VALUES (?, ?, 'RESTOCK', 10, ?, ?, ?)",
+        )
+        .bind(&today)
+        .bind(stock_id)
+        .bind(i * 10)
+        .bind(format!("Restock batch #{i}"))
+        .bind(format!("{today}T10:0{i}:00+07:00"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let (st, mv_p2, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        &format!("/api/reports/movements?date={today}&movement_type=RESTOCK&q=Ayam&page=2&limit=2"),
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mv_p2["total"], 3);
+    assert_eq!(mv_p2["total_pages"], 2);
+    assert_eq!(mv_p2["items"].as_array().unwrap().len(), 1);
+
+    // 3. Email report logs pagination & filter
+    for i in 1..=3 {
+        sqlx::query(
+            "INSERT INTO email_report_logs (business_date, trigger_type, status, subject, recipients_json, started_at) VALUES ('2026-12-04', 'MANUAL', 'SENT', ?, '[\"owner@example.com\"]', ?)",
+        )
+        .bind(format!("Laporan Harian #{i}"))
+        .bind(format!("2026-12-04T23:3{i}:00+07:00"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let (st, em_p1, _) = send_json_with_cookie(
+        &app,
+        Method::GET,
+        "/api/admin/email-report-logs?status=SENT&trigger_type=MANUAL&q=owner%40example&page=1&limit=2",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(em_p1["total"], 3);
+    assert_eq!(em_p1["total_pages"], 2);
+    assert_eq!(em_p1["items"].as_array().unwrap().len(), 2);
 }

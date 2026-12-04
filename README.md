@@ -195,6 +195,8 @@ Ekstrak isi bundle (`/nota-digital-backend`, `/static`, `/nota-digital.service`)
 | `AUTH_MAX_FAILED_ATTEMPTS` | `5` | Jumlah salah password berturut-turut sebelum akun dikunci (`3` pada unit produksi) |
 | `AUTH_LOCKOUT_MINUTES` | `15` | Durasi kunci otomatis dalam menit (`0` = terkunci hingga dibuka Admin) |
 | `SESSION_TTL_HOURS` | `12` | Masa berlaku sesi login dalam jam |
+| `SESSION_RETENTION_DAYS` | `30` | Lama simpan riwayat login/logout yang sudah kedaluwarsa atau logout dalam hari (`7–365`; sesi aktif tidak pernah dihapus) |
+| `AUTH_EVENTS_RETENTION_DAYS` | `30` | Lama simpan log keamanan (`auth_events`) dalam hari (`7–365`) |
 | `COOKIE_SECURE` | `false` | Set `true` saat berjalan di belakang HTTPS (Caddy) |
 | `SEED_SAMPLE_DATA` | `false` | Set `true` hanya untuk mengisi contoh menu & stok saat database kosong |
 | `SMTP_HOST` | *(kosong / nonaktif)* | Host server SMTP untuk laporan PDF harian (mis. `smtp.gmail.com`) |

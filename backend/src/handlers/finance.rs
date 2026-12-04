@@ -258,7 +258,7 @@ pub async fn update_menu_cost(
     auth.require_roles(&[Role::Owner, Role::Admin])?;
 
     if let Some(cost) = req.cost_price {
-        if cost < 0 || cost > MAX_MENU_COST {
+        if !(0..=MAX_MENU_COST).contains(&cost) {
             return Err(AppError::Validation(format!(
                 "Modal menu harus antara Rp 0 hingga Rp {MAX_MENU_COST}"
             )));

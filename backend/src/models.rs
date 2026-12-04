@@ -1230,3 +1230,61 @@ pub struct SendDailyEmailResponse {
     pub log: EmailReportLogItem,
     pub message: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaginatedResponse<T> {
+    pub items: Vec<T>,
+    pub total: i64,
+    pub page: i64,
+    pub limit: i64,
+    pub total_pages: i64,
+}
+
+impl<T> PaginatedResponse<T> {
+    pub fn new(items: Vec<T>, total: i64, page: i64, limit: i64) -> Self {
+        let safe_limit = limit.max(1);
+        let safe_total = total.max(0);
+        let total_pages = if safe_total == 0 {
+            1
+        } else {
+            (safe_total + safe_limit - 1) / safe_limit
+        };
+        Self {
+            items,
+            total: safe_total,
+            page: page.max(1),
+            limit: safe_limit,
+            total_pages,
+        }
+    }
+}
+
+/// Normalizes `(page, limit)` into `(page, limit, offset)` with safe bounds (`limit` 1..=100, default 20).
+pub fn normalize_pagination(page: Option<i64>, limit: Option<i64>) -> (i64, i64, i64) {
+    let p = page.unwrap_or(1).max(1);
+    let l = limit.unwrap_or(20).clamp(1, 100);
+    let offset = (p - 1).saturating_mul(l);
+    (p, l, offset)
+}
+
+/// Escapes SQL LIKE wildcards (`\`, `%`, `_`) and wraps in `%...%` for `LIKE ? ESCAPE '\'`.
+pub fn build_like_pattern(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lowered: String = trimmed.chars().take(100).collect::<String>().to_lowercase();
+    let mut escaped = String::with_capacity(lowered.len() + 4);
+    escaped.push('%');
+    for ch in lowered.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped.push('%');
+    Some(escaped)
+}

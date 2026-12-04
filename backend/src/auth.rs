@@ -83,6 +83,41 @@ impl Role {
     }
 }
 
+pub const DEFAULT_AUTH_RETENTION_DAYS: i64 = 30;
+pub const MIN_AUTH_RETENTION_DAYS: i64 = 7;
+pub const MAX_AUTH_RETENTION_DAYS: i64 = 365;
+pub const AUTH_CLEANUP_INTERVAL_HOURS: i64 = 6;
+
+pub fn parse_retention_days(var_name: &str, raw: Option<&str>) -> i64 {
+    let Some(raw_trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_AUTH_RETENTION_DAYS;
+    };
+
+    match raw_trimmed.parse::<i64>() {
+        Ok(parsed) => {
+            let clamped = parsed.clamp(MIN_AUTH_RETENTION_DAYS, MAX_AUTH_RETENTION_DAYS);
+            if clamped != parsed {
+                tracing::warn!(
+                    env_var = var_name,
+                    raw = raw_trimmed,
+                    clamped,
+                    "Nilai retensi di luar batas aman (7-365 hari), disesuaikan otomatis"
+                );
+            }
+            clamped
+        }
+        Err(_) => {
+            tracing::warn!(
+                env_var = var_name,
+                raw = raw_trimmed,
+                default = DEFAULT_AUTH_RETENTION_DAYS,
+                "Nilai retensi tidak valid, menggunakan nilai bawaan"
+            );
+            DEFAULT_AUTH_RETENTION_DAYS
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AuthConfig {
     pub admin_username: String,
@@ -91,6 +126,8 @@ pub struct AuthConfig {
     pub lockout_minutes: i64,
     pub session_ttl_hours: i64,
     pub cookie_secure: bool,
+    pub session_retention_days: i64,
+    pub auth_events_retention_days: i64,
 }
 
 impl fmt::Debug for AuthConfig {
@@ -102,6 +139,8 @@ impl fmt::Debug for AuthConfig {
             .field("lockout_minutes", &self.lockout_minutes)
             .field("session_ttl_hours", &self.session_ttl_hours)
             .field("cookie_secure", &self.cookie_secure)
+            .field("session_retention_days", &self.session_retention_days)
+            .field("auth_events_retention_days", &self.auth_events_retention_days)
             .finish()
     }
 }
@@ -152,6 +191,16 @@ impl AuthConfig {
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
 
+        let session_retention_env = std::env::var("SESSION_RETENTION_DAYS").ok();
+        let session_retention_days =
+            parse_retention_days("SESSION_RETENTION_DAYS", session_retention_env.as_deref());
+
+        let auth_events_retention_env = std::env::var("AUTH_EVENTS_RETENTION_DAYS").ok();
+        let auth_events_retention_days = parse_retention_days(
+            "AUTH_EVENTS_RETENTION_DAYS",
+            auth_events_retention_env.as_deref(),
+        );
+
         Ok(Self {
             admin_username,
             admin_password,
@@ -159,6 +208,8 @@ impl AuthConfig {
             lockout_minutes,
             session_ttl_hours,
             cookie_secure,
+            session_retention_days,
+            auth_events_retention_days,
         })
     }
 
@@ -171,6 +222,8 @@ impl AuthConfig {
             lockout_minutes: self.lockout_minutes,
             session_ttl_hours: self.session_ttl_hours,
             cookie_secure: self.cookie_secure,
+            session_retention_days: self.session_retention_days,
+            auth_events_retention_days: self.auth_events_retention_days,
         }
     }
 }
@@ -392,17 +445,33 @@ pub async fn record_auth_event(
     Ok(())
 }
 
-/// Prunes old expired sessions (>90 days) and keeps auth_events bounded to prevent unbounded disk growth.
-pub async fn prune_old_auth_records(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    let cutoff = (Local::now() - chrono::Duration::days(90)).to_rfc3339();
-    sqlx::query("DELETE FROM user_sessions WHERE expires_at < ?")
-        .bind(&cutoff)
-        .execute(pool)
-        .await?;
+/// Prunes old expired/logged-out sessions and auth_events beyond configured retention windows.
+/// Active sessions (`logout_at IS NULL AND expires_at >= cutoff`) are never deleted.
+pub async fn prune_old_auth_records(
+    pool: &SqlitePool,
+    session_retention_days: i64,
+    auth_events_retention_days: i64,
+) -> Result<(), sqlx::Error> {
+    let session_days = session_retention_days.clamp(MIN_AUTH_RETENTION_DAYS, MAX_AUTH_RETENTION_DAYS);
+    let events_days =
+        auth_events_retention_days.clamp(MIN_AUTH_RETENTION_DAYS, MAX_AUTH_RETENTION_DAYS);
+    let now = Local::now();
+    let session_cutoff = (now - chrono::Duration::days(session_days)).to_rfc3339();
+    let events_cutoff = (now - chrono::Duration::days(events_days)).to_rfc3339();
+
+    sqlx::query(
+        "DELETE FROM user_sessions WHERE expires_at < ? OR (logout_at IS NOT NULL AND logout_at < ?)",
+    )
+    .bind(&session_cutoff)
+    .bind(&session_cutoff)
+    .execute(pool)
+    .await?;
+
     sqlx::query("DELETE FROM auth_events WHERE created_at < ?")
-        .bind(&cutoff)
+        .bind(&events_cutoff)
         .execute(pool)
         .await?;
+
     Ok(())
 }
 
@@ -665,5 +734,21 @@ impl FromRequestParts<AppState> for AuthUser {
             token_hash,
             peer_addr,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_retention_days_handles_default_clamp_and_invalid() {
+        assert_eq!(parse_retention_days("SESSION_RETENTION_DAYS", None), 30);
+        assert_eq!(parse_retention_days("SESSION_RETENTION_DAYS", Some("   ")), 30);
+        assert_eq!(parse_retention_days("SESSION_RETENTION_DAYS", Some("60")), 60);
+        assert_eq!(parse_retention_days("SESSION_RETENTION_DAYS", Some(" 14 ")), 14);
+        assert_eq!(parse_retention_days("SESSION_RETENTION_DAYS", Some("2")), 7);
+        assert_eq!(parse_retention_days("SESSION_RETENTION_DAYS", Some("999")), 365);
+        assert_eq!(parse_retention_days("SESSION_RETENTION_DAYS", Some("abc")), 30);
     }
 }

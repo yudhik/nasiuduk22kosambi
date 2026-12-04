@@ -371,14 +371,13 @@ impl PdfCanvas {
     fn draw_text_in_box(
         &mut self,
         text: &str,
-        x: f32,
-        y: f32,
-        max_w: f32,
+        bounds: (f32, f32, f32),
         font: FontKind,
         size: f32,
         align: Align,
         color: Rgb,
     ) {
+        let (x, y, max_w) = bounds;
         let fitted = truncate_to_width(text, font, size, max_w);
         let draw_x = match align {
             Align::Left => x,
@@ -425,9 +424,7 @@ impl PdfCanvas {
         for col in cols {
             self.draw_text_in_box(
                 col.label,
-                x + 4.0,
-                text_y,
-                (col.width - 8.0).max(4.0),
+                (x + 4.0, text_y, (col.width - 8.0).max(4.0)),
                 FontKind::Bold,
                 7.8,
                 col.align,
@@ -475,9 +472,7 @@ impl PdfCanvas {
             if let Some((txt, font, color)) = cells.get(idx) {
                 self.draw_text_in_box(
                     txt,
-                    x + 4.0,
-                    text_y,
-                    (col.width - 8.0).max(4.0),
+                    (x + 4.0, text_y, (col.width - 8.0).max(4.0)),
                     *font,
                     7.6,
                     col.align,
@@ -621,9 +616,7 @@ pub fn generate_daily_report_pdf(bundle: &DailyEmailReportBundle) -> AppResult<V
     );
     canvas.draw_text_in_box(
         &format!("Tanggal: {date_dmy}"),
-        MARGIN_X + CONTENT_W - 180.0,
-        hdr_bottom + 34.0,
-        168.0,
+        (MARGIN_X + CONTENT_W - 180.0, hdr_bottom + 34.0, 168.0),
         FontKind::Bold,
         10.0,
         Align::Right,
@@ -631,9 +624,7 @@ pub fn generate_daily_report_pdf(bundle: &DailyEmailReportBundle) -> AppResult<V
     );
     canvas.draw_text_in_box(
         &format!("Status Toko: {}", store_status_label(&rep.store_status)),
-        MARGIN_X + CONTENT_W - 180.0,
-        hdr_bottom + 17.0,
-        168.0,
+        (MARGIN_X + CONTENT_W - 180.0, hdr_bottom + 17.0, 168.0),
         FontKind::Regular,
         8.5,
         Align::Right,

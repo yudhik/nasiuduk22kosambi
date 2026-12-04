@@ -427,7 +427,7 @@ pub async fn close_store(
     if let Some(entries) = req.as_ref().and_then(|r| r.physical_stocks.as_ref()) {
         for entry in entries {
             if let Some(phys) = entry.physical_stock {
-                if phys < 0 || phys > 1_000_000 {
+                if !(0..=1_000_000).contains(&phys) {
                     return Err(AppError::Validation(
                         "Stok fisik harus antara 0 hingga 1.000.000".into(),
                     ));

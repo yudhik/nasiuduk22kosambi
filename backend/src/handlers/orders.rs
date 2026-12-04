@@ -35,7 +35,7 @@ fn format_rupiah_id(amount: i64) -> String {
         out.push('-');
     }
     for (idx, ch) in digits.chars().enumerate() {
-        if idx > 0 && (digits.len() - idx) % 3 == 0 {
+        if idx > 0 && (digits.len() - idx).is_multiple_of(3) {
             out.push('.');
         }
         out.push(ch);
@@ -284,7 +284,7 @@ pub async fn create_order(
     .await?;
 
     let order_id = order_res.last_insert_rowid();
-    let effective_costs = crate::handlers::finance::resolve_effective_menu_costs_conn(&mut *tx).await?;
+    let effective_costs = crate::handlers::finance::resolve_effective_menu_costs_conn(&mut tx).await?;
 
     for item in &req.items {
         let menu = &menu_map[&item.menu_item_id];
@@ -1073,9 +1073,10 @@ pub async fn update_order(
     }
 
     // Replace order_items, preserving original price & cost snapshot for existing menu_item_ids
-    let effective_costs = crate::handlers::finance::resolve_effective_menu_costs_conn(&mut *tx).await?;
+    let effective_costs = crate::handlers::finance::resolve_effective_menu_costs_conn(&mut tx).await?;
     let mut new_subtotal: i64 = 0;
-    let mut new_item_rows: Vec<(i64, String, i64, Option<i64>, i64, i64, String)> =
+    type NewOrderItemRow = (i64, String, i64, Option<i64>, i64, i64, String);
+    let mut new_item_rows: Vec<NewOrderItemRow> =
         Vec::with_capacity(normalized_items.len());
     for (menu_id, qty, item_note) in &normalized_items {
         let resolved_cost = effective_costs.get(menu_id).and_then(|c| c.cost_price);
@@ -1346,7 +1347,7 @@ pub async fn pay_order(
                 // Backward-compatible empty/legacy payload defaults to exact cash
                 None => order.total_amount,
             };
-            if tendered < 0 || tendered > MAX_CASH_RECEIVED {
+            if !(0..=MAX_CASH_RECEIVED).contains(&tendered) {
                 return Err(AppError::Validation(
                     "Nominal uang tunai tidak valid".into(),
                 ));

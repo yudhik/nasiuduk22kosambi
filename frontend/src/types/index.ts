@@ -641,6 +641,20 @@ export interface AuthEventLog {
   created_at: string;
 }
 
+export interface PaginatedResponse<T> {
+  items: T[];
+  total: number;
+  page: number;
+  limit: number;
+  total_pages: number;
+}
+
+export interface AuthRetentionPolicy {
+  session_retention_days: number;
+  auth_events_retention_days: number;
+  cleanup_interval_hours: number;
+}
+
 export interface SingleMenuCostItem {
   menu_item_id: number;
   name: string;

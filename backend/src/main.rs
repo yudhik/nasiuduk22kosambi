@@ -5,9 +5,12 @@ use std::{
 };
 
 use nota_digital_backend::{
-    auth::{prune_old_auth_records, sync_env_admin, unlock_user_by_username, AuthConfig},
+    auth::{
+        prune_old_auth_records, sync_env_admin, unlock_user_by_username, AuthConfig,
+        AUTH_CLEANUP_INTERVAL_HOURS,
+    },
     build_router,
-    db::{init_pool, init_pool_existing_only},
+    db::{init_pool, init_pool_existing_only, optimize_sqlite},
     email_report::{prune_old_email_report_logs, spawn_daily_email_scheduler, SmtpConfigState},
     AppState, APP_GIT_SHA, APP_VERSION,
 };
@@ -132,17 +135,36 @@ async fn main() {
         .await
         .expect("Gagal menyinkronkan akun admin dari environment variable");
 
+    tracing::info!(
+        session_retention_days = auth_config.session_retention_days,
+        auth_events_retention_days = auth_config.auth_events_retention_days,
+        cleanup_interval_hours = AUTH_CLEANUP_INTERVAL_HOURS,
+        "Kebijakan retensi sesi & log keamanan aktif"
+    );
+
     // Periodic background cleanup for expired sessions, auth audit logs, and aged email logs
     let cleanup_pool = pool.clone();
+    let session_retention_days = auth_config.session_retention_days;
+    let auth_events_retention_days = auth_config.auth_events_retention_days;
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
+        let mut interval =
+            tokio::time::interval(Duration::from_secs(AUTH_CLEANUP_INTERVAL_HOURS as u64 * 3600));
         loop {
             interval.tick().await;
-            if let Err(err) = prune_old_auth_records(&cleanup_pool).await {
+            if let Err(err) = prune_old_auth_records(
+                &cleanup_pool,
+                session_retention_days,
+                auth_events_retention_days,
+            )
+            .await
+            {
                 tracing::warn!(error = %err, "failed to prune old auth records");
             }
             if let Err(err) = prune_old_email_report_logs(&cleanup_pool).await {
                 tracing::warn!(error = %err, "failed to prune old email report logs");
+            }
+            if let Err(err) = optimize_sqlite(&cleanup_pool).await {
+                tracing::warn!(error = %err, "failed to optimize sqlite database");
             }
         }
     });
