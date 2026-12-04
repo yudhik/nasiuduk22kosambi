@@ -829,16 +829,20 @@ fn compose_daily_email_payload(bundle: &DailyEmailReportBundle) -> AppResult<Out
     })
 }
 
+struct EmailLogOutcome<'a> {
+    status: &'a str,
+    is_zero_activity: bool,
+    subject: &'a str,
+    pdf_bytes: i64,
+    next_retry_at: Option<String>,
+    error_message: &'a str,
+    completed_at: &'a str,
+}
+
 async fn finalize_email_log(
     pool: &SqlitePool,
     log_id: i64,
-    status: &str,
-    is_zero_activity: bool,
-    subject: &str,
-    pdf_bytes: i64,
-    next_retry_at: Option<String>,
-    error_message: &str,
-    completed_at: &str,
+    outcome: &EmailLogOutcome<'_>,
 ) -> Result<(), sqlx::Error> {
     let mut tx = begin_write_tx(pool).await?;
     sqlx::query(
@@ -854,13 +858,13 @@ async fn finalize_email_log(
         WHERE id = ?
         "#,
     )
-    .bind(status)
-    .bind(if is_zero_activity { 1_i64 } else { 0_i64 })
-    .bind(subject)
-    .bind(pdf_bytes)
-    .bind(next_retry_at)
-    .bind(error_message)
-    .bind(completed_at)
+    .bind(outcome.status)
+    .bind(if outcome.is_zero_activity { 1_i64 } else { 0_i64 })
+    .bind(outcome.subject)
+    .bind(outcome.pdf_bytes)
+    .bind(outcome.next_retry_at.as_deref())
+    .bind(outcome.error_message)
+    .bind(outcome.completed_at)
     .bind(log_id)
     .execute(&mut *tx)
     .await?;
@@ -871,34 +875,16 @@ async fn finalize_email_log(
 async fn finalize_email_log_resilient(
     pool: &SqlitePool,
     log_id: i64,
-    status: &str,
-    is_zero_activity: bool,
-    subject: &str,
-    pdf_bytes: i64,
-    next_retry_at: Option<String>,
-    error_message: &str,
-    completed_at: &str,
+    outcome: &EmailLogOutcome<'_>,
 ) {
     for attempt in 0..3 {
-        match finalize_email_log(
-            pool,
-            log_id,
-            status,
-            is_zero_activity,
-            subject,
-            pdf_bytes,
-            next_retry_at.clone(),
-            error_message,
-            completed_at,
-        )
-        .await
-        {
+        match finalize_email_log(pool, log_id, outcome).await {
             Ok(()) => return,
             Err(err) => {
                 if attempt == 2 {
                     tracing::error!(
                         log_id,
-                        status,
+                        status = outcome.status,
                         error = %err,
                         "gagal memperbarui status log email di database setelah 3 percobaan"
                     );
@@ -1073,13 +1059,15 @@ pub async fn send_test_email(state: &AppState, actor: &AuthUser) -> AppResult<Em
             finalize_email_log_resilient(
                 &state.pool,
                 log_id,
-                "SENT",
-                false,
-                &subject,
-                0,
-                None,
-                "",
-                &done_at,
+                &EmailLogOutcome {
+                    status: "SENT",
+                    is_zero_activity: false,
+                    subject: &subject,
+                    pdf_bytes: 0,
+                    next_retry_at: None,
+                    error_message: "",
+                    completed_at: &done_at,
+                },
             )
             .await;
             tracing::info!(
@@ -1093,13 +1081,15 @@ pub async fn send_test_email(state: &AppState, actor: &AuthUser) -> AppResult<Em
             finalize_email_log_resilient(
                 &state.pool,
                 log_id,
-                "FAILED",
-                false,
-                &subject,
-                0,
-                None,
-                &err.message,
-                &done_at,
+                &EmailLogOutcome {
+                    status: "FAILED",
+                    is_zero_activity: false,
+                    subject: &subject,
+                    pdf_bytes: 0,
+                    next_retry_at: None,
+                    error_message: &err.message,
+                    completed_at: &done_at,
+                },
             )
             .await;
             Err(AppError::BadGateway(err.message))
@@ -1203,13 +1193,15 @@ pub async fn send_manual_daily_report(
             finalize_email_log_resilient(
                 &state.pool,
                 log_id,
-                "SENT",
-                is_zero,
-                &subject,
-                pdf_bytes,
-                None,
-                "",
-                &done_at,
+                &EmailLogOutcome {
+                    status: "SENT",
+                    is_zero_activity: is_zero,
+                    subject: &subject,
+                    pdf_bytes,
+                    next_retry_at: None,
+                    error_message: "",
+                    completed_at: &done_at,
+                },
             )
             .await;
             tracing::info!(
@@ -1226,13 +1218,15 @@ pub async fn send_manual_daily_report(
             finalize_email_log_resilient(
                 &state.pool,
                 log_id,
-                "FAILED",
-                is_zero,
-                &subject,
-                0,
-                None,
-                &err.message,
-                &done_at,
+                &EmailLogOutcome {
+                    status: "FAILED",
+                    is_zero_activity: is_zero,
+                    subject: &subject,
+                    pdf_bytes: 0,
+                    next_retry_at: None,
+                    error_message: &err.message,
+                    completed_at: &done_at,
+                },
             )
             .await;
             Err(AppError::BadGateway(err.message))
@@ -1558,13 +1552,15 @@ pub async fn run_scheduled_tick_at(
             finalize_email_log_resilient(
                 &state.pool,
                 run.log_id,
-                "SENT",
-                is_zero,
-                &subject,
-                pdf_bytes,
-                None,
-                "",
-                &done_rfc3339,
+                &EmailLogOutcome {
+                    status: "SENT",
+                    is_zero_activity: is_zero,
+                    subject: &subject,
+                    pdf_bytes,
+                    next_retry_at: None,
+                    error_message: "",
+                    completed_at: &done_rfc3339,
+                },
             )
             .await;
             tracing::info!(
@@ -1586,13 +1582,15 @@ pub async fn run_scheduled_tick_at(
             finalize_email_log_resilient(
                 &state.pool,
                 run.log_id,
-                "FAILED",
-                is_zero,
-                &subject,
-                0,
-                next_retry.clone(),
-                &err.message,
-                &done_rfc3339,
+                &EmailLogOutcome {
+                    status: "FAILED",
+                    is_zero_activity: is_zero,
+                    subject: &subject,
+                    pdf_bytes: 0,
+                    next_retry_at: next_retry.clone(),
+                    error_message: &err.message,
+                    completed_at: &done_rfc3339,
+                },
             )
             .await;
             tracing::warn!(

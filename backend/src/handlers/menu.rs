@@ -669,7 +669,7 @@ fn parse_csv_price(raw: &str) -> Result<i64, String> {
         .parse::<i64>()
         .map_err(|_| format!("harga '{raw}' tidak valid"))?;
 
-    if price < 0 || price > MAX_MENU_PRICE {
+    if !(0..=MAX_MENU_PRICE).contains(&price) {
         return Err(format!("harga harus antara 0 hingga {MAX_MENU_PRICE}"));
     }
     Ok(price)

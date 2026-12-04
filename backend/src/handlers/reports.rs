@@ -187,7 +187,7 @@ pub(crate) async fn build_daily_report_in_tx(
     .fetch_all(&mut **tx)
     .await?;
 
-    let effective_costs = crate::handlers::finance::resolve_effective_menu_costs_conn(&mut **tx).await?;
+    let effective_costs = crate::handlers::finance::resolve_effective_menu_costs_conn(tx).await?;
 
     #[derive(Debug, FromRow)]
     struct DailyMenuCostRow {
@@ -510,7 +510,7 @@ pub async fn update_physical_stock(
 
     for entry in req.entries {
         if let Some(phys) = entry.physical_stock {
-            if phys < 0 || phys > 1_000_000 {
+            if !(0..=1_000_000).contains(&phys) {
                 return Err(AppError::Validation(
                     "Stok fisik harus antara 0 hingga 1.000.000".into(),
                 ));
@@ -1107,7 +1107,7 @@ pub async fn get_performance_analytics(
         }
     }
 
-    let effective_costs = crate::handlers::finance::resolve_effective_menu_costs_conn(&mut *tx).await?;
+    let effective_costs = crate::handlers::finance::resolve_effective_menu_costs_conn(&mut tx).await?;
 
     #[derive(Debug, FromRow)]
     struct AnalyticsMenuCostRow {
@@ -1284,7 +1284,7 @@ pub async fn get_performance_analytics(
             has_unset_cost: m.has_unset_cost,
         })
         .collect();
-    bottom_menus.sort_by(|a, b| a.quantity_sold.cmp(&b.quantity_sold));
+    bottom_menus.sort_by_key(|a| a.quantity_sold);
 
     #[derive(Debug, FromRow)]
     struct StockAggRow {
@@ -1438,7 +1438,7 @@ pub async fn get_performance_analytics(
             }
         })
         .collect();
-    user_order_intervals.sort_by(|a, b| b.orders_created.cmp(&a.orders_created));
+    user_order_intervals.sort_by_key(|a| std::cmp::Reverse(a.orders_created));
 
     Ok(Json(PerformanceAnalyticsResponse {
         from_date,

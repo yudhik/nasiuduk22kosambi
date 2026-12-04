@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   ClipboardEdit,
@@ -10,17 +10,8 @@ import {
   Wallet,
 } from 'lucide-react';
 import { api, setUnauthorizedHandler } from './api/client';
-import { PromotionsSection } from './components/PromotionsSection';
-import { ReceiptPrintView } from './components/ReceiptPrintView';
 import { ToastContainer, type ToastMessage } from './components/ToastContainer';
-import { VouchersSection } from './components/VouchersSection';
-import { AdminUsersPage, roleBadge } from './pages/AdminUsersPage';
-import { CashierOrdersPage } from './pages/CashierOrdersPage';
-import { DailyReportPage } from './pages/DailyReportPage';
-import { ExpensesPage } from './pages/ExpensesPage';
 import { LoginPage } from './pages/LoginPage';
-import { MenuStockPage } from './pages/MenuStockPage';
-import { WaiterOrderPage } from './pages/WaiterOrderPage';
 import {
   STORE_NAME,
   type AuthUser,
@@ -30,6 +21,49 @@ import {
   type TabKey,
 } from './types';
 import { todayLocalDate } from './utils/format';
+import { roleBadge } from './utils/roles';
+
+const WaiterOrderPage = lazy(() =>
+  import('./pages/WaiterOrderPage').then((m) => ({ default: m.WaiterOrderPage }))
+);
+const CashierOrdersPage = lazy(() =>
+  import('./pages/CashierOrdersPage').then((m) => ({ default: m.CashierOrdersPage }))
+);
+const MenuStockPage = lazy(() =>
+  import('./pages/MenuStockPage').then((m) => ({ default: m.MenuStockPage }))
+);
+const PromotionsSection = lazy(() =>
+  import('./components/PromotionsSection').then((m) => ({ default: m.PromotionsSection }))
+);
+const VouchersSection = lazy(() =>
+  import('./components/VouchersSection').then((m) => ({ default: m.VouchersSection }))
+);
+const ExpensesPage = lazy(() =>
+  import('./pages/ExpensesPage').then((m) => ({ default: m.ExpensesPage }))
+);
+const DailyReportPage = lazy(() =>
+  import('./pages/DailyReportPage').then((m) => ({ default: m.DailyReportPage }))
+);
+const AdminUsersPage = lazy(() =>
+  import('./pages/AdminUsersPage').then((m) => ({ default: m.AdminUsersPage }))
+);
+const ReceiptPrintView = lazy(() =>
+  import('./components/ReceiptPrintView').then((m) => ({ default: m.ReceiptPrintView }))
+);
+
+function PageLoadingSkeleton() {
+  return (
+    <div aria-busy="true" aria-label="Memuat halaman" className="space-y-4">
+      <div className="h-16 animate-pulse rounded-2xl border border-brand-amber-soft/70 bg-white/80" />
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+        <div className="h-24 animate-pulse rounded-2xl border border-brand-amber-soft/70 bg-white/80" />
+        <div className="h-24 animate-pulse rounded-2xl border border-brand-amber-soft/70 bg-white/80" />
+        <div className="col-span-2 h-24 animate-pulse rounded-2xl border border-brand-amber-soft/70 bg-white/80 sm:col-span-1" />
+      </div>
+      <div className="h-56 animate-pulse rounded-2xl border border-brand-amber-soft/70 bg-white/80" />
+    </div>
+  );
+}
 
 const ALL_NAV_ITEMS: Array<{
   key: TabKey;
@@ -340,6 +374,7 @@ export default function App() {
 
         {/* Main Content */}
         <main className="mx-auto max-w-7xl px-3 py-4 sm:px-4 sm:py-6">
+          <Suspense fallback={<PageLoadingSkeleton />}>
           {activeTab === 'waiter' && user.allowed_tabs.includes('waiter') && (
             <WaiterOrderPage
               currentUser={user}
@@ -439,6 +474,7 @@ export default function App() {
               onReceiptSettingsUpdated={setReceiptSettings}
             />
           )}
+          </Suspense>
         </main>
 
         {/* Mobile Bottom Navigation */}
@@ -482,11 +518,15 @@ export default function App() {
       </div>
 
       {/* Printable Receipt Modal (Kasir Browser Fallback Preview) */}
-      <ReceiptPrintView
-        order={printOrder}
-        receiptSettings={receiptSettings}
-        onClose={() => setPrintOrder(null)}
-      />
+      <Suspense fallback={null}>
+        {printOrder && (
+          <ReceiptPrintView
+            order={printOrder}
+            receiptSettings={receiptSettings}
+            onClose={() => setPrintOrder(null)}
+          />
+        )}
+      </Suspense>
     </>
   );
 }

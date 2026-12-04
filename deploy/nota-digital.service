@@ -35,7 +35,8 @@ ProtectKernelTunables=true
 ProtectControlGroups=true
 RestrictAddressFamilies=AF_INET AF_INET6
 ReadWritePaths=/opt/nota-digital/data
-MemoryMax=512M
+MemoryHigh=192M
+MemoryMax=256M
 
 [Install]
 WantedBy=multi-user.target
