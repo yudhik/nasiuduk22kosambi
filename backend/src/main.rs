@@ -10,7 +10,7 @@ use nota_digital_backend::{
         AUTH_CLEANUP_INTERVAL_HOURS,
     },
     build_router,
-    db::{init_pool, init_pool_existing_only},
+    db::{init_pool, init_pool_existing_only, optimize_sqlite},
     email_report::{prune_old_email_report_logs, spawn_daily_email_scheduler, SmtpConfigState},
     AppState, APP_GIT_SHA, APP_VERSION,
 };
@@ -162,6 +162,9 @@ async fn main() {
             }
             if let Err(err) = prune_old_email_report_logs(&cleanup_pool).await {
                 tracing::warn!(error = %err, "failed to prune old email report logs");
+            }
+            if let Err(err) = optimize_sqlite(&cleanup_pool).await {
+                tracing::warn!(error = %err, "failed to optimize sqlite database");
             }
         }
     });

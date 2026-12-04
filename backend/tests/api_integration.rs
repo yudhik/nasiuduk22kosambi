@@ -1999,7 +1999,7 @@ async fn test_quota_promotions_and_receipt_promo_section() {
     let channels: Vec<SalesChannel> = serde_json::from_value(ch_val).unwrap();
     let regular_id = channels.iter().find(|c| c.code == "regular").unwrap().id;
 
-    let mut make_order = |qty: i64| {
+    let make_order = |qty: i64| {
         let app = app.clone();
         let cookie = cashier_cookie.clone();
         async move {

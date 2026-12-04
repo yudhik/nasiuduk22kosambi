@@ -98,7 +98,8 @@ pub async fn init_pool(database_url: &str, seed_defaults: bool) -> Result<Sqlite
     if !is_memory {
         connect_opts = connect_opts
             .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal);
+            .synchronous(SqliteSynchronous::Normal)
+            .pragma("wal_autocheckpoint", "1000");
     }
 
     let pool = SqlitePoolOptions::new()
@@ -128,6 +129,12 @@ pub async fn init_pool_existing_only(database_url: &str) -> Result<SqlitePool, s
         .acquire_timeout(Duration::from_secs(5))
         .connect_with(connect_opts)
         .await
+}
+
+/// Runs `PRAGMA optimize=0x10002` so SQLite analyzes all tables across pooled connections.
+pub async fn optimize_sqlite(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::query("PRAGMA optimize=0x10002").execute(pool).await?;
+    Ok(())
 }
 
 pub async fn begin_write_tx(pool: &SqlitePool) -> Result<Transaction<'_, Sqlite>, sqlx::Error> {
@@ -234,7 +241,8 @@ async fn seed_initial_catalog_if_empty(pool: &SqlitePool) -> Result<(), sqlx::Er
         stock_ids.insert(name, res.last_insert_rowid());
     }
 
-    let menus: Vec<(&str, &str, i64, Vec<(&str, i64)>)> = vec![
+    type SeedMenuSpec<'a> = (&'a str, &'a str, i64, Vec<(&'a str, i64)>);
+    let menus: Vec<SeedMenuSpec<'_>> = vec![
         ("Nasi Uduk Biasa", "Makanan", 10000, vec![("Nasi Uduk", 1)]),
         (
             "Paket Nasi Uduk Ayam Goreng",
